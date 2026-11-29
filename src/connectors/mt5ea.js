@@ -58,10 +58,31 @@ function holdMin(t) {
   return t.holdSeconds != null && t.holdSeconds !== '' && Number.isFinite(h) && h >= 0 ? Math.round(h / 6) / 10 : null;
 }
 
+function r2(n) { return Math.round(((+n || 0) + Number.EPSILON) * 100) / 100; }
+function fnum(v) { const n = parseFloat(v); return Number.isFinite(n) ? n : 0; }
+// The broker's own money figures for a closed trade. The journal stores the NET
+// result in pnl (what the account balance actually moved by) and keeps the costs
+// beside it as negatives, like every other connector:
+//   pnl = profit + commission + swap + fee
+// EA v1.07+ sends profit (gross) and the commission / fee of the WHOLE position
+// (the entry deal's share as well as the exit's). Older EAs sent the gross profit
+// in pnl and only the exit deal's commission, so for them profit = pnl.
+function money(t) {
+  const has = (k) => t[k] != null && String(t[k]).trim() !== '';
+  const gross = has('profit') ? fnum(t.profit) : fnum(t.pnl);
+  const commission = r2(fnum(t.commission)), swap = r2(fnum(t.swap)), fee = r2(fnum(t.fee));
+  const net = r2(gross + commission + swap + fee);
+  return { gross: r2(gross), commission, swap, fee, net };
+}
+
 function normalize(t, uid, accountId) {
   const openMs = Number(t.tradeDate) || Date.now();
-  const pnl = Math.round(((parseFloat(t.pnl) || 0) + Number.EPSILON) * 100) / 100;
-  const result = t.result || (pnl > 0 ? 'WIN' : pnl < 0 ? 'LOSS' : 'BREAKEVEN');
+  const m = money(t);
+  const pnl = m.net;
+  // Win / loss is decided on the net result (a trade that made $0.40 but paid
+  // $1.40 commission lost money).
+  const result = pnl > 0.004 ? 'WIN' : pnl < -0.004 ? 'LOSS' : 'BREAKEVEN';
+  const off = Number(t.serverGmtOffset);
   return {
     uid,
     pair: String(t.pair || ''),
@@ -76,7 +97,13 @@ function normalize(t, uid, accountId) {
     // terminal clock (written as if UTC), so it is rebuilt from that.
     openTime: eaOpenTime(t, openMs),
     ...(holdMin(t) != null ? { holdMinutes: holdMin(t) } : {}),
-    swap: parseFloat(t.swap) || 0, commission: parseFloat(t.commission) || 0,
+    grossPnl: m.gross, swap: m.swap, commission: m.commission,
+    ...(m.fee ? { fee: m.fee } : {}),
+    // EA v1.07+: costs cover the whole position (entry + exit deals).
+    ...(t.costsV ? { costsV: Number(t.costsV) || 1 } : {}),
+    // The MT5 server's offset from UTC when the trade was sent (seconds), so the
+    // terminal-clock times above can be placed on a real timeline if ever needed.
+    ...(Number.isFinite(off) && Math.abs(off) <= 14 * 3600 ? { brokerUtcOffsetMin: Math.round(off / 60) } : {}),
     session: t.session || getSessionFromTime(openMs),
     ticket: String(t.ticket || ''),
     positionId: t.positionId ? String(t.positionId) : '',
