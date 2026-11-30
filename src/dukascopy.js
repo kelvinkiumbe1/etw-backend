@@ -10,6 +10,11 @@
 //   minute  {CODE}/{YYYY}/{MM}/{DD}/BID_candles_min_1.bi5   (offsets from the day)
 //   hour    {CODE}/{YYYY}/{MM}/BID_candles_hour_1.bi5       (offsets from the month)
 //   day     {CODE}/{YYYY}/BID_candles_day_1.bi5             (offsets from the year)
+// A day's minute file only appears after that day is over, so a trade taken
+// today has no minute file yet. For such days the minutes are built from the
+// hourly tick files instead, which appear soon after each hour ends:
+//   ticks   {CODE}/{YYYY}/{MM}/{DD}/{HH}h_ticks.bi5          (20-byte records:
+//           int32 ms offset from the hour, ask, bid, float32 ask/bid volume)
 // MM is zero-based (January = 00). A finished period never changes, so parsed
 // files are cached for a long time; the current one only briefly.
 const LZMA = require('lzma-purejs-requirejs');
@@ -110,6 +115,50 @@ async function fetchFile(url) {
   }
   throw lastErr;
 }
+
+// Bid ticks of one hour -> one-minute bars (same shape as the minute files).
+function parseTicks(buf, baseSec, scale) {
+  const raw = Buffer.from(LZMA.decompressFile(buf));
+  const bars = [];
+  let cur = null;
+  for (let i = 0; i + 20 <= raw.length; i += 20) {
+    const t = baseSec + Math.floor(raw.readUInt32BE(i) / 1000);
+    const bid = raw.readInt32BE(i + 8) / scale;
+    if (!(bid > 0)) continue;
+    const vol = raw.readFloatBE(i + 16);
+    const m = t - (t % 60);
+    if (!cur || cur.time !== m) {
+      if (cur) bars.push(cur);
+      cur = { time: m, open: bid, high: bid, low: bid, close: bid, volume: 0 };
+    } else {
+      if (bid > cur.high) cur.high = bid;
+      if (bid < cur.low) cur.low = bid;
+      cur.close = bid;
+    }
+    cur.volume += vol > 0 ? vol : 1;
+  }
+  if (cur) bars.push(cur);
+  return bars;
+}
+
+// The tick files for the hours of one day that overlap [fromSec, toSec].
+function tickFilesFor(code, dayStart, fromSec, toSec) {
+  const out = [];
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = Date.now() / 1000;
+  for (let h = 0; h < 24; h++) {
+    const start = dayStart + h * 3600, end = start + 3600;
+    if (end <= fromSec || start > toSec || start > now) continue;
+    const d = new Date(start * 1000);
+    const path = `${d.getUTCFullYear()}/${pad(d.getUTCMonth())}/${pad(d.getUTCDate())}/${pad(h)}h_ticks.bi5`;
+    out.push({ url: `${BASE}/${code}/${path}`, kind: 'ticks', start, end, done: end <= now - 3 * 3600 });
+  }
+  return out;
+}
+
+// Minute files of days that ended within this window may not be published
+// yet: don't remember "no file" for them, and fall back to ticks.
+const RECENT = 3 * DAY;
 
 function parse(buf, baseSec, scale) {
   const raw = Buffer.from(LZMA.decompressFile(buf));
@@ -216,18 +265,33 @@ async function getCandles({ symbol, interval, from, to }) {
       return filesFor(finer, inst.code, Math.max(fromSec, f.start), Math.min(toSec, f.end - 1));
     }));
   }
+  // Today (or a day not over yet) has no minute file: read its tick files.
+  files = [].concat(...files.map((f) => (f.kind === 'minute' && !f.done)
+    ? tickFilesFor(inst.code, f.start, fromSec, toSec) : [f]));
+  const nowSec = Date.now() / 1000;
   let missing = 0, lastErr = null;
-  const parts = await mapLimit(files, 4, async (f) => {
+  const load = async (f) => {
     const hit = cacheGet(f.url);
     if (hit) return hit;
+    const recent = f.end > nowSec - RECENT;
+    let buf = f.done ? await storedFile(f.url) : undefined;
+    if (buf === null && recent) buf = undefined;           // an old "no file" mark for a fresh day: ask again
+    if (buf === undefined) {
+      buf = await fetchFile(f.url);
+      if (f.done && (buf || !recent)) keepFile(f.url, buf);
+    }
+    const bars = buf ? (f.kind === 'ticks' ? parseTicks(buf, f.start, inst.scale) : parse(buf, f.start, inst.scale)) : [];
+    cacheSet(f.url, bars, f.done && (bars.length || !recent) ? 30 * DAY * 1000 : 60 * 1000);
+    return bars;
+  };
+  const parts = await mapLimit(files, 4, async (f) => {
     try {
-      let buf = f.done ? await storedFile(f.url) : undefined;
-      if (buf === undefined) {
-        buf = await fetchFile(f.url);
-        if (f.done) keepFile(f.url, buf);
+      const bars = await load(f);
+      // A recently finished day whose minute file isn't out yet: use its ticks.
+      if (!bars.length && f.kind === 'minute' && f.end > nowSec - RECENT) {
+        const ticks = tickFilesFor(inst.code, f.start, fromSec, toSec);
+        return [].concat(...(await mapLimit(ticks, 4, (t) => load(t).catch(() => []))));
       }
-      const bars = buf ? parse(buf, f.start, inst.scale) : [];
-      cacheSet(f.url, bars, f.done ? 30 * DAY * 1000 : 60 * 1000);
       return bars;
     } catch (e) {
       missing++; lastErr = e;                              // not cached: the next request retries it
