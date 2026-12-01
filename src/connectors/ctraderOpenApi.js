@@ -455,6 +455,7 @@ async function fetchClosedTrades({ uid, clientId, clientSecret, accessToken, fro
 
   const allTrades = [];
   const accountMeta = [];
+  const disabled = [];   // accounts the broker has switched off (e.g. an ended prop-firm challenge)
   for (const env of ['live', 'demo']) {
     if (!byEnv[env].length) continue;
     const session = new CtSession(env);
@@ -467,8 +468,15 @@ async function fetchClosedTrades({ uid, clientId, clientSecret, accessToken, fro
           allTrades.push(...r.trades);
           accountMeta.push({ accountId: String(r.ctid), label: r.accountLabel, live: r.isLive });
         } catch (e) {
-          ok = false;
-          console.error('ctrader account sync failed', acc.ctidTraderAccountId, '-', e.message);
+          if (isDisabledError(e)) {
+            // Not a temporary failure: retrying won't help, and it must not
+            // hold back the sync cursor for the user's other accounts.
+            disabled.push({ accountId: String(acc.ctidTraderAccountId), label: accountLabel(acc), live: !!acc.isLive });
+            console.warn('[ctrader] account', acc.ctidTraderAccountId, 'is disabled by the broker -', e.message);
+          } else {
+            ok = false;
+            console.error('ctrader account sync failed', acc.ctidTraderAccountId, '-', e.message);
+          }
         }
       }
     } catch (e) {
@@ -480,8 +488,13 @@ async function fetchClosedTrades({ uid, clientId, clientSecret, accessToken, fro
   }
   allTrades.sort((a, b) => a.tradeDate - b.tradeDate);
   console.log('[ctrader] total closed trades fetched across accounts:', allTrades.length, 'in', ((Date.now() - t0) / 1000).toFixed(1) + 's', ok ? '(complete)' : '(INCOMPLETE — will retry)');
-  return { accounts: accountMeta, trades: allTrades, ok };
+  return { accounts: accountMeta, trades: allTrades, ok, disabled };
 }
+
+// RET_ACCOUNT_DISABLED: the broker has switched the trading account off — for a
+// prop firm, usually a challenge that ended, failed or moved to a new phase.
+function isDisabledError(e) { return /ACCOUNT_DISABLED/.test(String((e && e.message) || '')); }
+function accountLabel(acc) { return (acc.brokerTitleShort ? acc.brokerTitleShort + ' ' : '') + (acc.traderLogin || acc.ctidTraderAccountId); }
 
 // ── Broker-native candles (trendbars) for Trade Replay / Backtesting ──────────
 // cTrader trendbars encode prices as deltas from `low`, all scaled ×10^5, and the
@@ -643,7 +656,10 @@ async function fetchCashFlows({ clientId, clientSecret, accessToken, from, to })
             ws = we;
           }
           meta.push({ ctid: String(ctid), label, live: !!acc.isLive, balance: balanceNow });
-        } catch (e) { ok = false; console.warn('[ctrader] cash flow failed for', ctid, '-', e.message); }
+        } catch (e) {
+          if (isDisabledError(e)) continue;   // switched off by the broker — nothing to read, nothing to retry
+          ok = false; console.warn('[ctrader] cash flow failed for', ctid, '-', e.message);
+        }
       }
     } catch (e) { ok = false; console.warn('[ctrader] cash flow session', env, '-', e.message); }
     finally { session.close(); }
@@ -651,4 +667,4 @@ async function fetchCashFlows({ clientId, clientSecret, accessToken, from, to })
   return { ok, items, accounts: meta };
 }
 
-module.exports = { fetchClosedTrades, discoverAccounts, mapDeal, fetchTrendbars, levelsFromOrders, fetchOpenPositions, fetchCashFlows, PT };
+module.exports = { fetchClosedTrades, discoverAccounts, mapDeal, fetchTrendbars, levelsFromOrders, fetchOpenPositions, fetchCashFlows, PT, isDisabledError, accountLabel };

@@ -172,7 +172,7 @@ async function syncUser(uid, { backfill, journalAccountId } = {}) {
     ? now - 90 * 86400000
     : Math.max(Number(status.lastDealSyncAt || 0), now - 7 * 86400000);
 
-  const { accounts, trades, ok } = await engine.fetchClosedTrades({
+  const { accounts, trades, ok, disabled } = await engine.fetchClosedTrades({
     uid, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, accessToken: t.accessToken, from, to: now,
   });
 
@@ -195,6 +195,8 @@ async function syncUser(uid, { backfill, journalAccountId } = {}) {
     lastSyncAt: now,
     note: null,
     error: null,
+    disabledAccounts: disabled || [],
+    warning: disabledWarning(disabled, accounts),
   };
   // Only advance the cursor / mark backfill done when the pull was COMPLETE.
   // If it failed (e.g. rate-limited), leave them so the next poll retries the
@@ -212,6 +214,19 @@ async function syncUser(uid, { backfill, journalAccountId } = {}) {
   if (written) console.log('ctrader: wrote', written, 'new trade(s) for', uid, 'profile', jid || '(default)');
   else if (!ok) console.log('ctrader: sync incomplete for', uid, '— will retry on next poll');
   return written;
+}
+
+// Shown on the cTrader card when the broker has switched an account off, so
+// the trader sees why nothing imports instead of "0 trades imported".
+function disabledWarning(disabled, active) {
+  if (!disabled || !disabled.length) return null;
+  const names = disabled.map((a) => '"' + a.label + '"').join(', ');
+  const one = disabled.length === 1;
+  return (one ? 'Your broker has disabled the account ' : 'Your broker has disabled these accounts: ') + names + ', so '
+    + (one ? 'there is nothing to import from it' : 'there is nothing to import from them') + '. '
+    + 'With a prop firm this usually means the challenge ended, was failed or moved to a new phase (each phase gets a new account). '
+    + 'Approve the new account with "Connect with cTrader"'
+    + ((active && active.length) ? ' — your other cTrader accounts keep syncing.' : '.');
 }
 
 // Deposits / withdrawals / other balance operations → `cashflows`.
