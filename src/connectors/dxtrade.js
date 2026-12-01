@@ -35,8 +35,49 @@ function validateWebUrl(webUrl) {
 function apiBase(webUrl) { return validateWebUrl(webUrl) + '/api'; }
 const setStatus = (uid, patch) => store.setStatus(uid, STATUS_KEY, patch);
 
+// The host name check above can be dodged by a name that RESOLVES to a private
+// address, or by a redirect to one. So every request resolves its host first and
+// refuses private ranges, and redirects are followed by hand (max 3), each hop
+// checked the same way. Credentials are never re-sent to a different host.
+const dns = require('dns').promises;
+const net = require('net');
+function privateIp(ip) {
+  if (net.isIPv4(ip)) {
+    const o = ip.split('.').map(Number);
+    return o[0] === 10 || o[0] === 127 || o[0] === 0 || (o[0] === 100 && o[1] >= 64 && o[1] <= 127) ||
+      (o[0] === 172 && o[1] >= 16 && o[1] <= 31) || (o[0] === 192 && o[1] === 168) ||
+      (o[0] === 169 && o[1] === 254) || o[0] >= 224;
+  }
+  const v = String(ip).toLowerCase();
+  if (v.startsWith('::ffff:')) return privateIp(v.slice(7));
+  return v === '::1' || v === '::' || v.startsWith('fc') || v.startsWith('fd') || v.startsWith('fe80');
+}
+async function assertPublic(u) {
+  validateWebUrl(u.origin);
+  let addrs;
+  try { addrs = await dns.lookup(u.hostname, { all: true }); } catch (e) { throw new Error('Could not reach that DXtrade address.'); }
+  if (!addrs.length || addrs.some((a) => privateIp(a.address))) throw new Error('That DXtrade host is not allowed.');
+}
+async function safeFetch(url, opts) {
+  let u = new URL(url), o = Object.assign({}, opts, { redirect: 'manual' });
+  const origin = u.origin;
+  for (let hop = 0; hop <= 3; hop++) {
+    await assertPublic(u);
+    const r = await fetch(u.toString(), o);
+    if (r.status < 300 || r.status >= 400 || !r.headers.get('location')) return r;
+    const next = new URL(r.headers.get('location'), u);
+    if (next.protocol !== 'https:') throw new Error('DXtrade redirected to an insecure address.');
+    if (next.origin !== origin) {   // never carry the password or session to another host
+      const h = Object.assign({}, o.headers || {}); delete h.Authorization; delete h.authorization;
+      o = Object.assign({}, o, { headers: h, body: undefined, method: 'GET' });
+    }
+    u = next;
+  }
+  throw new Error('DXtrade redirected too many times.');
+}
+
 async function req(url, opts) {
-  const r = await fetch(url, opts);
+  const r = await safeFetch(url, opts);
   const text = await r.text();
   let body; try { body = text ? JSON.parse(text) : {}; } catch (e) { body = { raw: text }; }
   if (!r.ok) { const err = new Error((body && (body.message || body.error)) || ('HTTP ' + r.status)); err.status = r.status; throw err; }
