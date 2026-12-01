@@ -28,7 +28,8 @@ async function accessFor(uid, tokenClaims) {
     return { active: true, plan: tokenClaims.plan || 'essential', expiresAt: tokenClaims.expiresAt || null };
   }
   const user = await admin.auth().getUser(uid);
-  if (isComp(user.email)) return { active: true, plan: 'pro', comp: true };
+  // Verified only: anyone can sign up with an address they don't own.
+  if (user.emailVerified === true && isComp(user.email)) return { active: true, plan: 'pro', comp: true };
   const c = user.customClaims || {};
   return { active: claimActive(c), plan: c.plan || null, expiresAt: c.expiresAt || null };
 }

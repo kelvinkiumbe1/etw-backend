@@ -61,6 +61,8 @@ function mailHtml(lines) {
     + lines.map((l) => '<p>' + l + '</p>').join('')
     + '<p style="color:#888;font-size:12px">ETW University · 1-on-1 mentorship</p></div>';
 }
+// Names in the HTML emails come from user profiles: escape them.
+const h = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 async function emailTo(addr, name, subject, lines) {
   if (!addr) return;
   email.sendEmail({ to: addr, toName: name || '', subject, html: mailHtml(lines) }).catch(() => {});
@@ -94,8 +96,9 @@ function mount(app, requireAuth, database) {
 
   // ── Is the signed-in user a mentor? (drives which UI the page shows) ──
   app.get('/api/mentorship/is-mentor', requireAuth, (req, res) => {
-    const em = String(req.token.email || '').toLowerCase();
-    res.json({ mentor: mentorEmails().includes(em) });
+    // A listed address only counts once it is verified (as in the Firestore rules).
+    const em = req.token.email_verified === true ? String(req.token.email || '').toLowerCase() : '';
+    res.json({ mentor: !!em && mentorEmails().includes(em) });
   });
 
   // ── BOOK — Pro: one per calendar month, one upcoming at a time. Ultra: unlimited ──
@@ -151,7 +154,7 @@ function mount(app, requireAuth, database) {
       pushTo(booked.mentorUid, 'New mentorship booking', student + ' booked your ' + when + ' slot.', '/mentor-portal.html');
       mentorContact(booked.mentorUid).then(({ email: addr, name }) => emailTo(addr, name,
         'New ETW University booking — ' + when,
-        ['<b>' + student + '</b> just booked your <b>' + when + '</b> slot ('
+        ['<b>' + h(student) + '</b> just booked your <b>' + when + '</b> slot ('
           + (booked.durationMin || 45) + ' min).']
           .concat(agenda ? ['They want to cover: <i>' + agenda.replace(/</g, '&lt;') + '</i>'] : [])
           .concat(['Open your <a href="' + SITE + '/etw-university.html">mentor dashboard</a> to see the details. The session runs on the built-in video call and ends automatically when the time is up.'])));
@@ -184,7 +187,7 @@ function mount(app, requireAuth, database) {
       pushTo(info.mentorUid, 'Booking cancelled', (info.studentName || 'Your student') + ' cancelled the ' + when + ' session. The slot is open again.', '/mentor-portal.html');
       mentorContact(info.mentorUid).then(({ email: addr, name }) => emailTo(addr, name,
         'Booking cancelled — ' + when,
-        [(info.studentName || 'Your student') + ' cancelled the <b>' + when + '</b> session.',
+        [h(info.studentName || 'Your student') + ' cancelled the <b>' + when + '</b> session.',
          'The slot is open for other students again.']));
       res.json({ ok: true });
     } catch (e) {
@@ -259,7 +262,7 @@ function mount(app, requireAuth, database) {
         (moved.from.studentName || 'Your student') + ' moved the ' + oldWhen + ' session to ' + newWhen + '.', '/etw-university.html');
       mentorContact(moved.from.mentorUid).then(({ email: addr, name }) => emailTo(addr, name,
         'Session rescheduled — now ' + newWhen,
-        [(moved.from.studentName || 'Your student') + ' moved their session from <b>' + oldWhen + '</b> to <b>' + newWhen + '</b>.',
+        [h(moved.from.studentName || 'Your student') + ' moved their session from <b>' + oldWhen + '</b> to <b>' + newWhen + '</b>.',
          'The old time is open for other mentees again.']));
       res.json({ ok: true });
     } catch (e) {
@@ -289,14 +292,14 @@ function mount(app, requireAuth, database) {
           'Your session with ' + (s.studentName || 'a student') + ' starts soon (' + when + ').', '/mentor-portal.html');
         mentorContact(s.mentorUid).then(({ email: addr, name }) => emailTo(addr, name,
           'Reminder: mentorship session in ' + mins + ' minutes',
-          ['Your session with <b>' + (s.studentName || 'a student') + '</b> starts at <b>' + when + '</b>.',
+          ['Your session with <b>' + h(s.studentName || 'a student') + '</b> starts at <b>' + when + '</b>.',
            'Join from your <a href="' + SITE + '/mentor-portal.html">mentor portal</a> — the Join button unlocks 10 minutes before.']));
 
         pushTo(s.studentUid, 'Session in ' + mins + ' minutes',
           'Your session with ' + (s.mentorName || 'your mentor') + ' starts soon (' + when + ').', '/etw-university.html');
         if (s.studentEmail) emailTo(s.studentEmail, s.studentName,
           'Reminder: your mentorship session is in ' + mins + ' minutes',
-          ['Your session with <b>' + (s.mentorName || 'your mentor') + '</b> starts at <b>' + when + '</b>.',
+          ['Your session with <b>' + h(s.mentorName || 'your mentor') + '</b> starts at <b>' + when + '</b>.',
            'Join from <a href="' + SITE + '/etw-university.html">ETW University</a> — the Join button unlocks 10 minutes before.']);
       }
     } catch (e) { console.warn('[mentorship] sweep:', e.message); }
@@ -324,7 +327,7 @@ function mount(app, requireAuth, database) {
           pushTo(d.studentUid, mentorName + ' added new session times',
             'A slot just opened (' + when + ') — book it before someone else does.', '/etw-university.html');
           if (d.email) emailTo(d.email, d.name, mentorName + ' has new session times on ETW University',
-            ['<b>' + mentorName + '</b> just added availability (next: <b>' + when + '</b>).',
+            ['<b>' + h(mentorName) + '</b> just added availability (next: <b>' + when + '</b>).',
              '<a href="' + SITE + '/etw-university.html">Book your session</a> before the slots fill up.']);
           w.ref.delete().catch(() => {});
         }
