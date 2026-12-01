@@ -424,8 +424,13 @@ service cloud.firestore {
       // billing code reads the mirror (e.g. which sale backs the plan when a
       // refund arrives), so a client that could edit it could keep a refunded
       // plan. The app never writes it; only the Admin SDK does.
+      // ctrader / ibkr are the server-side broker links. The Verified Track Record
+      // reads them (live vs demo), so the browser must not be able to edit them.
+      // btReg lists the backtest sessions the server counted; the terminal only
+      // opens those, so a client that could edit it could skip the allowance.
       return ['syncTokens', 'mt5Direct', 'mt5DirectAccounts', 'aiGuard', 'btQuota',
-              'referral', 'referredBy', 'aiUsage', 'replayQuota', 'subscription'];
+              'referral', 'referredBy', 'aiUsage', 'replayQuota', 'subscription',
+              'ctrader', 'ibkr', 'btReg'];
     }
     match /users/{uid} {
       allow read:   if isAuthed() && (ownsData(uid) || isAdmin());
@@ -565,11 +570,17 @@ service cloud.firestore {
           && (!('studentEmail' in d) || (d.studentEmail is string && d.studentEmail.size() <= 200))
           && (!('active'       in d) || d.active == true);
     }
+    // Only PRIVATE codes (random, kind:'private') or the featured mentors' public
+    // codes can attach a student. Older codes were derived from the mentor's user
+    // id, so anyone could compute one; those stopped working with this change.
+    // Adding a featured mentor in the app (MM_FEATURED_MENTORS)? Add their code here.
     function inviteBelongsTo(code, mentorUid) {
       return code is string && code.size() >= 6 && code.size() <= 32
           && exists(/databases/$(database)/documents/mentorInvites/$(code))
           && get(/databases/$(database)/documents/mentorInvites/$(code)).data.mentorUid == mentorUid
-          && get(/databases/$(database)/documents/mentorInvites/$(code)).data.get('active', true) != false;
+          && get(/databases/$(database)/documents/mentorInvites/$(code)).data.get('active', true) != false
+          && (get(/databases/$(database)/documents/mentorInvites/$(code)).data.get('kind', '') == 'private'
+              || code in ['TZ12WFL7', '1W2BKFX1', '3VNV2K1U']);
     }
     match /mentorRelationships/{relationId} {
       allow read: if isAuthed() && (

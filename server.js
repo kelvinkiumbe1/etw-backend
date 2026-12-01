@@ -3797,8 +3797,56 @@ async function pruneDormantAccounts() {
 }
 
 const port = process.env.PORT || 8080;
+// ── One-time: sign the broker-synced trades stored before trade signatures ──
+// existed, so Verified Track Records carry on as they were. Only trades that
+// carry a sync tag, have no signature yet and were not edited are signed. Runs
+// once (marker etwConfig/trackSig); POST /api/admin/track-sig/backfill reruns it.
+const SYNC_SOURCES = ['mt5', 'mt4', 'mt5-ea', 'mt4-ea', 'mt5-direct', 'mt4-direct', 'mt5-live', 'mt4-live', 'ctrader_open_api', 'ibkr'];
+async function backfillTradeSigs() {
+  const tradeSig = require('./src/tradeSig');
+  if (!tradeSig.keySource()) { console.warn('[track-sig] no signing key; backfill skipped'); return { signed: 0 }; }
+  let signed = 0, seen = 0;
+  for (const src of SYNC_SOURCES) {
+    let last = null;
+    for (;;) {
+      let q = db.collection('trades').where('source', '==', src).orderBy(admin.firestore.FieldPath.documentId()).limit(400);
+      if (last) q = q.startAfter(last);
+      const snap = await q.get();
+      if (snap.empty) break;
+      const batch = db.batch(); let n = 0;
+      snap.docs.forEach((d) => {
+        seen++;
+        const t = d.data() || {};
+        if (t.vSig || t.vVoid) return;
+        const pnl = parseFloat(String(t.pnl == null ? '' : t.pnl).replace(/[^0-9.\-]/g, ''));
+        if (t.vPnl != null && Number.isFinite(pnl) && Math.abs(Number(t.vPnl) - pnl) > 0.01) return;   // edited: stays unverified
+        batch.update(d.ref, { vSig: tradeSig.sign(d.id, t) }); n++;
+      });
+      if (n) { await batch.commit(); signed += n; }
+      last = snap.docs[snap.docs.length - 1];
+      if (snap.size < 400) break;
+    }
+  }
+  console.log('[track-sig] backfill done: signed', signed, 'of', seen, 'synced trades (key from', tradeSig.keySource() + ')');
+  return { signed, seen };
+}
+async function backfillTradeSigsOnce() {
+  try {
+    const ref = db.collection('etwConfig').doc('trackSig');
+    const m = await ref.get();
+    if (m.exists && m.data().v1At) return;
+    const r = await backfillTradeSigs();
+    await ref.set({ v1At: Date.now(), signed: r.signed || 0 }, { merge: true });
+  } catch (e) { console.error('[track-sig] backfill failed (will retry on next start):', e.message); }
+}
+app.post('/api/admin/track-sig/backfill', authLimiter, requireAdmin, async (req, res) => {
+  try { res.json(Object.assign({ ok: true }, await backfillTradeSigs())); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
 app.listen(port, () => {
   console.log('etw-sync-backend listening on :' + port);
+  setTimeout(backfillTradeSigsOnce, 30 * 1000);
 tokens.startMeter();
 bybit.resumeAll();   // Bybit links poll from this process; restart them after every deploy
 ibkr.resumeAll();    // same for Interactive Brokers Flex links
