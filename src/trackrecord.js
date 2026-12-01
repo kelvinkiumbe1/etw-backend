@@ -34,6 +34,7 @@
 // ════════════════════════════════════════════════════════════════════════════
 'use strict';
 const crypto = require('crypto');
+const tradeSig = require('./tradeSig');
 
 const S = (v) => (v == null ? '' : String(v));
 const low = (v) => S(v).trim().toLowerCase();
@@ -170,7 +171,8 @@ function mount(app, opts) {
   // ── trades of one journal account, classified by provenance ──
   async function tradesOf(du) {
     const s = await db.collection('trades').where('uid', '==', du).get();
-    const rows = s.docs.map((d) => Object.assign({ id: d.id }, d.data() || {}))
+    // The document id always wins over any stored "id" field (signatures are bound to it).
+    const rows = s.docs.map((d) => Object.assign({}, d.data() || {}, { id: d.id }))
       .filter((t) => t && S(t.result).toUpperCase() !== 'OPEN' && !t.loadingPlaceholder && !S(t.id).startsWith('demo-'));
     const groups = new Map(), flat = [];
     for (const t of rows) { if (t.mergeGroup) { const g = groups.get(t.mergeGroup) || []; g.push(t); groups.set(t.mergeGroup, g); } else flat.push([t, null]); }
@@ -186,6 +188,8 @@ function mount(app, opts) {
         symbol: S(t.pair || t.symbol).toUpperCase(), direction: S(t.direction).toUpperCase(),
         source: low(t.source), execSource: low(t.execSource),
         vVoid: !!(t.vVoid || (g && g.some((x) => x.vVoid))),
+        // signed by this server's sync when it was written (every part of a merged trade)
+        signed: g ? g.every((x) => tradeSig.verify(x.id, x)) : tradeSig.verify(t.id, t),
         vPnl: g ? null : (t.vPnl != null && isFinite(num(t.vPnl)) ? r2(num(t.vPnl)) : null),
         rawResult: res, merged: !!g,
         hay: low([t.brokerAccount, t.mt5AccountKey, t.extId, t.sourceTradeId, t.brokerName].map(S).join(' ')),
@@ -203,7 +207,7 @@ function mount(app, opts) {
   async function buildAccount(acc) {
     const [conns, trades] = await Promise.all([connectionsOf(acc.du), tradesOf(acc.du)]);
     const liveConns = conns.filter((c) => c.live), demoConns = conns.filter((c) => !c.live);
-    const excluded = { manual: 0, fileImport: 0, demo: 0, edited: 0, unattributed: 0 };
+    const excluded = { manual: 0, fileImport: 0, demo: 0, edited: 0, unattributed: 0, unsigned: 0 };
     const included = [];
     for (const t of trades) {
       const kind = classify(t);
@@ -218,6 +222,8 @@ function mount(app, opts) {
       if (t.vVoid) { excluded.edited++; continue; }
       if (t.vPnl != null && Math.abs(t.vPnl - t.pnl) > 0.01) { excluded.edited++; continue; }
       if (!t.merged && ((t.rawResult === 'WIN' && t.pnl < -0.009) || (t.rawResult === 'LOSS' && t.pnl > 0.009))) { excluded.edited++; continue; }
+      // carries a sync tag but was not written (or was changed after) by ETW's own sync
+      if (!t.signed) { excluded.unsigned++; continue; }
       // synced: make sure it did not come from a demo connection of this account
       if (DEMO_RE.test(t.hay)) { excluded.demo++; continue; }
       const hitsDemo = demoConns.some((c) => (c.login && t.hay.includes(low(c.login))) || (c.label && t.hay.includes(low(c.label))) || (c.server && t.hay.includes(low(c.server))));
@@ -230,6 +236,9 @@ function mount(app, opts) {
     }
     const lastSync = liveConns.reduce((m, c) => Math.max(m, c.lastSync || 0), 0);
     let status, asOf = null; const reasons = [];
+    const unsignedNote = excluded.unsigned
+      ? excluded.unsigned + ' trade' + (excluded.unsigned === 1 ? '' : 's') + ' marked as synced ' + (excluded.unsigned === 1 ? 'doesn\'t' : 'don\'t') + ' match what ETW\'s broker sync recorded, so ' + (excluded.unsigned === 1 ? 'it is' : 'they are') + ' left out.'
+      : '';
     if (!conns.length && !included.length) {
       status = 'not_connected';
       reasons.push('No broker or prop firm autosync is connected to this account.');
@@ -252,6 +261,7 @@ function mount(app, opts) {
       status = stale ? 'verified_up_to' : 'verified';
       if (stale) { asOf = lastSync; reasons.push('The sync has not reported for more than 7 days.'); }
     }
+    if (unsignedNote) reasons.push(unsignedNote);
     const verified = status === 'verified' || status === 'verified_up_to';
     return {
       id: acc.id, name: acc.name, status, verified, asOf: asOf ? iso(asOf) : null, reasons,

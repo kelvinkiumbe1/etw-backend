@@ -17,6 +17,41 @@
 const zlib = require('zlib');
 
 const PLAN_LIMITS = { essential: 0, pro: 3, ultra: Infinity };
+
+// ── Which sessions the terminal may open ─────────────────────────────
+// Sessions live in the browser, so the counter alone could be skipped by
+// putting a session there some other way (an edited backup import, say).
+// users/{uid}.btReg lists the session ids the server counted, and the
+// terminal asks /api/backtest/open before it loads any bars:
+//   sids    ids that may be opened
+//   unbound sessions counted without an id yet (a page that doesn't send one);
+//           the next new id opened takes one
+//   legacy  sessions made before this check existed that have been let in
+// Sessions created before the check went live (id time < etwConfig/btSessions
+// .sidCutoff) are let in up to LEGACY_CAP per user, so nobody loses the
+// sessions they already have.
+const SID_RE = /^bt_(\d{10,16})$/;
+const MAX_SIDS = 500;
+const MAX_UNBOUND = 12;
+const LEGACY_CAP = 25;
+// Ids are 'bt_' + Date.now(). Any other shape can only be an older session,
+// so it reads as time 0 and falls under the legacy allowance.
+function sidMs(sid) { const m = SID_RE.exec(String(sid || '')); return m ? Number(m[1]) : 0; }
+function cleanSid(v) { const s = String(v == null ? '' : v); return /^[A-Za-z0-9_-]{1,80}$/.test(s) ? s : null; }
+function readReg(data) {
+  const r = (data && data.btReg) || {};
+  return {
+    sids: Array.isArray(r.sids) ? r.sids.filter((x) => typeof x === 'string') : [],
+    unbound: Math.max(0, Number(r.unbound) || 0),
+    legacy: Math.max(0, Number(r.legacy) || 0),
+  };
+}
+function addSid(list, sid) {
+  if (list.indexOf(sid) >= 0) return list;
+  const next = list.concat([sid]);
+  if (next.length > MAX_SIDS) { next.sort((a, b) => sidMs(a) - sidMs(b)); next.splice(0, next.length - MAX_SIDS); }
+  return next;
+}
 const CHUNK = 900000;            // chars per Firestore doc (1 MiB hard limit)
 const MAX_CHUNKS = 24;           // ~21 MB of compressed backup
 const PLAN_NAME = { essential: 'Essential', pro: 'Pro', ultra: 'Ultra' };
@@ -55,6 +90,40 @@ function mount(app, requireAuth, db, access, planFor) {
       error: 'Backtesting is on the Pro plan (3 sessions a month) and unlimited on Ultra.' });
   }
 
+  // The moment this check went live; sessions older than it are "legacy".
+  let cutoffP = null;
+  function sidCutoff() {
+    if (!cutoffP) {
+      cutoffP = db.runTransaction(async (tx) => {
+        const ref = db.collection('etwConfig').doc('btSessions');
+        const snap = await tx.get(ref);
+        const have = snap.exists && Number(snap.data().sidCutoff);
+        if (have) return have;
+        const now = Date.now();
+        tx.set(ref, { sidCutoff: now }, { merge: true });
+        return now;
+      }).catch((e) => { cutoffP = null; throw e; });
+    }
+    return cutoffP;
+  }
+  setTimeout(() => { sidCutoff().catch((e) => console.warn('[backtest] cutoff:', e.message)); }, 5000);
+
+  // Remember an id without counting it (Ultra), so the session still opens if
+  // the plan later changes to Pro. Never blocks the caller.
+  async function rememberSid(uid, sid) {
+    if (!sid) return;
+    try {
+      const ref = db.collection('users').doc(uid);
+      await db.runTransaction(async (tx) => {
+        const snap = await tx.get(ref);
+        const reg = readReg(snap.exists && snap.data());
+        if (reg.sids.indexOf(sid) >= 0) return;
+        reg.sids = addSid(reg.sids, sid);
+        tx.set(ref, { btReg: reg }, { merge: true });
+      });
+    } catch (e) { console.warn('[backtest] remember sid:', e.message); }
+  }
+
   // GET /api/backtest/quota — read-only status for the badge.
   app.get('/api/backtest/quota', requireAuth, async (req, res) => {
     try {
@@ -75,12 +144,18 @@ function mount(app, requireAuth, db, access, planFor) {
 
   // POST /api/backtest/session — atomic check-and-increment, called BEFORE
   // the session is created locally.
+  // Optional body { sid }: the id the new session will have. Without one the
+  // count is kept as "unbound" and the next new session opened takes it.
   app.post('/api/backtest/session', requireAuth, async (req, res) => {
     const uid = req.uid;
+    const sid = cleanSid(req.body && req.body.sid);
     try {
       const { plan, expiresAt } = await resolve(req);
       if (!plan || plan === 'essential') return noAccess(res, plan);
-      if (plan === 'ultra') return res.json({ ok: true, plan, unlimited: true, limit: null, used: 0, remaining: null, resetLabel: '', cloudBackup: true });
+      if (plan === 'ultra') {
+        await rememberSid(uid, sid);
+        return res.json({ ok: true, plan, unlimited: true, limit: null, used: 0, remaining: null, resetLabel: '', cloudBackup: true });
+      }
       const limit = PLAN_LIMITS[plan];
       const ck = cycleKeyFor(uid, expiresAt);
       const userRef = db.collection('users').doc(uid);
@@ -88,8 +163,14 @@ function mount(app, requireAuth, db, access, planFor) {
         const snap = await tx.get(userRef);
         const quota = (snap.exists && snap.data().btQuota) || {};
         const used = quota.cycleKey === ck ? (quota.used || 0) : 0;
+        const reg = readReg(snap.exists && snap.data());
+        // A retry of a create that already went through (the reply was lost)
+        // is not a second session.
+        if (sid && reg.sids.indexOf(sid) >= 0) return { allowed: true, used };
         if (used >= limit) return { allowed: false, used };
-        tx.set(userRef, { btQuota: { cycleKey: ck, used: used + 1 } }, { merge: true });
+        if (sid) reg.sids = addSid(reg.sids, sid);
+        else reg.unbound = Math.min(MAX_UNBOUND, reg.unbound + 1);
+        tx.set(userRef, { btQuota: { cycleKey: ck, used: used + 1 }, btReg: reg }, { merge: true });
         return { allowed: true, used: used + 1 };
       });
       const resetLabel = resetLabelFor(expiresAt);
@@ -101,6 +182,46 @@ function mount(app, requireAuth, db, access, planFor) {
     } catch (e) {
       console.error('backtest/session:', e.message);
       res.status(500).json({ ok: false, error: 'Quota check failed.' });
+    }
+  });
+
+  // POST /api/backtest/open { sid } — may this session be opened? Called by
+  // the terminal before it loads any bars. Pro: only sessions the server
+  // counted (plus the legacy ones above). Ultra: any session.
+  app.post('/api/backtest/open', requireAuth, async (req, res) => {
+    const uid = req.uid;
+    const sid = cleanSid(req.body && req.body.sid);
+    if (!sid) return res.status(400).json({ ok: false, code: 'bad_sid', error: 'This session id is not valid.' });
+    try {
+      const { plan } = await resolve(req);
+      if (!plan || plan === 'essential') return noAccess(res, plan);
+      if (plan === 'ultra') { await rememberSid(uid, sid); return res.json({ ok: true, plan, unlimited: true }); }
+      const cutoff = await sidCutoff();
+      const userRef = db.collection('users').doc(uid);
+      const out = await db.runTransaction(async (tx) => {
+        const snap = await tx.get(userRef);
+        const reg = readReg(snap.exists && snap.data());
+        if (reg.sids.indexOf(sid) >= 0) return { ok: true };
+        if (reg.unbound > 0) {
+          reg.unbound -= 1; reg.sids = addSid(reg.sids, sid);
+          tx.set(userRef, { btReg: reg }, { merge: true });
+          return { ok: true, bound: 'new' };
+        }
+        if (sidMs(sid) < cutoff && reg.legacy < LEGACY_CAP) {
+          reg.legacy += 1; reg.sids = addSid(reg.sids, sid);
+          tx.set(userRef, { btReg: reg }, { merge: true });
+          return { ok: true, bound: 'legacy' };
+        }
+        return { ok: false };
+      });
+      if (!out.ok) {
+        return res.status(403).json({ ok: false, code: 'bt_session_unregistered', plan,
+          error: 'This session wasn\'t started from Backtesting, so it isn\'t part of your Pro allowance. Start a new session from Backtesting, or upgrade to Ultra for unlimited sessions.' });
+      }
+      res.json({ ok: true, plan });
+    } catch (e) {
+      console.error('backtest/open:', e.message);
+      res.status(500).json({ ok: false, error: 'Session check failed.' });
     }
   });
 
@@ -160,4 +281,4 @@ function mount(app, requireAuth, db, access, planFor) {
   });
 }
 
-module.exports = { mount, PLAN_LIMITS };
+module.exports = { mount, PLAN_LIMITS, _test: { SID_RE, sidMs, addSid, readReg, LEGACY_CAP } };

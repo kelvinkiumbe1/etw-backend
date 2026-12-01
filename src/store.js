@@ -65,7 +65,13 @@ async function writeTrades(trades) {
   let n = 0;
   for (let i = 0; i < trades.length; i += 400) {
     const batch = db.batch();
-    for (const t of trades.slice(i, i + 400)) { batch.set(db.collection('trades').doc(), t); n++; }
+    for (const t of trades.slice(i, i + 400)) {
+      const ref = db.collection('trades').doc();
+      // Signed so the Verified Track Record can tell a broker-synced trade from
+      // one typed in by hand (see tradeSig.js). Never blocks an import.
+      let vSig = null; try { vSig = require('./tradeSig').sign(ref.id, t); } catch (e) { /* no key: unsigned */ }
+      batch.set(ref, vSig ? Object.assign({}, t, { vSig }) : t); n++;
+    }
     await batch.commit();
   }
   // Single choke point for every connector, so risk interventions are evaluated
