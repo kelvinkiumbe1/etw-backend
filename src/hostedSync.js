@@ -254,7 +254,12 @@ async function claim(workerId, max) {
       pro: !!plan.pro,                      // the worker keeps live terminals for Pro accounts first
     });
     // Lets the journal show "Syncing now…" for every run, not just the first.
-    await mt5.setStatus(d.uid, d.everSynced ? { syncing: true, syncStartedAt: now } : { status: 'connecting', syncing: true, syncStartedAt: now }, d.accountKey).catch(() => {});
+    // A first import that has already failed keeps its error on screen while
+    // it retries — resetting it to "connecting" made the card say "Importing…"
+    // forever and hid the reason.
+    const failing = !d.everSynced && ((d.workerFails || 0) >= 2 || (d.loginFails || 0) > 0 || (d.unknownServerRuns || 0) > 0);
+    const run = (d.everSynced || failing) ? { syncing: true, syncStartedAt: now } : { status: 'connecting', syncing: true, syncStartedAt: now };
+    await mt5.setStatus(d.uid, run, d.accountKey).catch(() => {});
   }
   return jobs;
 }
@@ -327,7 +332,7 @@ const STUCK_MSG = {
   symbols: () => 'We are matching your broker\'s symbol names for this account. Sync retries automatically — no action needed.',
   broker_slow: () => 'Your broker is slow to send this account\'s data. We keep retrying automatically — no action needed.',
   save_failed: () => 'Trades were found but could not be saved. We are looking into it — no action needed.',
-  worker: () => 'Our sync server had trouble with this account. It retries automatically — no action needed.',
+  worker: (s) => 'Our sync server could not open MetaTrader for the server "' + s + '". We are looking into it and keep retrying automatically — no action needed.',
   other: () => 'This account has not synced in the last few tries. We keep retrying automatically. If it lasts more than a day, please contact support.',
 };
 function stuckStatus(result, detail, server, fails, since) {
