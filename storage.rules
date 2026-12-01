@@ -1,0 +1,66 @@
+rules_version = '2';
+
+// Firebase Storage rules for ETW Journal.
+// Publish in Firebase Console › Storage › Rules. When the console asks to let
+// Storage rules read Firestore (needed for the mentor list), allow it.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isAuthed() {
+      return request.auth != null;
+    }
+
+    // Same check as hasSub() in firestore.rules: the server-set `subscribed`
+    // claim, still within `expiresAt`. Signing in alone is not enough.
+    function hasSub() {
+      return isAuthed()
+          && 'subscribed' in request.auth.token
+          && request.auth.token.subscribed == true
+          && (!('expiresAt' in request.auth.token)
+              || request.time.toMillis() < request.auth.token.expiresAt);
+    }
+
+    // Same mentor allowlist as isMentorEmail() in firestore.rules.
+    // Verified addresses only: anyone can sign up with an address they don't own.
+    function verifiedEmail() {
+      return request.auth.token.get('email_verified', false) == true
+          ? request.auth.token.get('email', '') : '';
+    }
+    function isMentorEmail() {
+      return isAuthed()
+          && verifiedEmail() != ''
+          && verifiedEmail().lower()
+               in firestore.get(/databases/(default)/documents/etwConfig/mentors).data.emails;
+    }
+
+    // Keep in sync with isAdmin() in firestore.rules.
+    function isAdmin() {
+      return isAuthed() && (
+        verifiedEmail() in ['nekesasarah847@gmail.com']
+        || firestore.exists(/databases/(default)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    // ETW University PDFs: uni/pdfs/{mentor uid}/{file}.pdf
+    // Read: the same people who can read uniMaterials (subscribers, mentors, admins).
+    // The app opens these through the signed-in SDK; there are no public
+    // download links, and nobody can list the folder.
+    match /uni/pdfs/{uid}/{fileName} {
+      allow get: if hasSub() || isMentorEmail() || isAdmin();
+      allow list: if false;
+      allow create, update: if isAuthed()
+                    && request.auth.uid == uid
+                    && isMentorEmail()
+                    && request.resource.contentType == 'application/pdf'
+                    && request.resource.size > 0
+                    && request.resource.size <= 30 * 1024 * 1024
+                    && fileName.matches('.*[.][Pp][Dd][Ff]');
+      allow delete: if isAuthed() && (request.auth.uid == uid || isAdmin());
+    }
+
+    // Everything else is closed.
+    match /{all=**} {
+      allow read, write: if false;
+    }
+  }
+}

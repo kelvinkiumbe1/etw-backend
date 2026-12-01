@@ -2238,6 +2238,14 @@ async function grantSubscription(uid, plan, cycle, extra = {}, keepExpiresAt = 0
       if (bankUsed) doc.referral.bankedDays = admin.firestore.FieldValue.increment(-bankUsed);
     }
     await db.collection('users').doc(uid).set(doc, { merge: true });
+    // The sale that backs this access, kept where no browser can write
+    // (users/{uid}/private is sealed by the rules). Refunds check this, not the
+    // profile's subscription mirror.
+    if (extra && extra.saleId) {
+      await db.collection('users').doc(uid).collection('private').doc('billing')
+        .set({ saleId: String(extra.saleId), provider: extra.provider || null, at: now }, { merge: true })
+        .catch((e) => console.error('[billing] could not record backing sale for', uid + ':', e.message));
+    }
     // Pro → resume any MT5 Direct account held for the plan; Essential → hold it.
     setTimeout(() => { enforceDirectPlan(uid).catch(() => {}); }, 1500);
     return expiresAt;
@@ -2449,6 +2457,24 @@ app.all('/api/cron/subscriptions', authLimiter, async (req, res) => {
 // it thinks failed, and every recurring membership charge arrives as a NEW sale
 // id — so a GRANTED doc means "this exact charge is handled", while renewals
 // still land as fresh grants that push expiresAt forward.
+// The Gumroad sale that backs a uid's current access (server-only records).
+async function backingSaleId(uid) {
+  try {
+    const b = await db.collection('users').doc(uid).collection('private').doc('billing').get();
+    if (b.exists && b.data().saleId) return String(b.data().saleId);
+  } catch (e) { console.warn('[billing] read failed for', uid + ':', e.message); }
+  try {
+    const q = await db.collection('gumroadSales').where('uid', '==', uid).limit(200).get();
+    let best = null;
+    q.docs.forEach((d) => {
+      const x = d.data() || {};
+      if (x.status !== 'GRANTED' || x.kind === 'tokens') return;
+      if (!best || Number(x.at || 0) > best.at) best = { id: d.id, at: Number(x.at || 0) };
+    });
+    return best ? best.id : null;
+  } catch (e) { console.warn('[billing] sale lookup failed for', uid + ':', e.message); return null; }
+}
+
 async function settleGumroadSale(saleId, ping) {
   const ref = db.collection('gumroadSales').doc(saleId);
   const seen = await ref.get();
@@ -2481,9 +2507,14 @@ async function settleGumroadSale(saleId, ping) {
       return { ok: true, recovered };
     }
 
-    const snap = await db.collection('users').doc(granted.uid).get();
-    const sub = (snap.exists && snap.data().subscription) || {};
-    const backsAccess = sub.saleId === saleId && sub.status === 'active';
+    // Which sale backs the current access comes from server-only records:
+    // users/{uid}/private/billing (written at grant time), or for grants made
+    // before that existed, the latest sale we GRANTED to this uid. Never from
+    // users/{uid}.subscription, which the owner could once edit to dodge this.
+    const backing = await backingSaleId(granted.uid);
+    const u = await admin.auth().getUser(granted.uid).catch(() => null);
+    const live = !!(u && u.customClaims && u.customClaims.subscribed === true);
+    const backsAccess = live && backing === saleId;
     if (backsAccess) {
       await revokeSubscription(granted.uid, { reason: kind, saleId });
       console.log('[gumroad] revoked access for', granted.uid, 'after', kind, 'of sale', saleId);
@@ -3593,7 +3624,8 @@ app.post('/api/admin/tokens', authLimiter, requireAdmin, async (req, res) => {
 app.get('/api/subscribe/me', requireAuth, async (req, res) => {
   try {
     const user = await admin.auth().getUser(req.uid);
-    if (isComp(user.email)) {
+    // Verified only: anyone can sign up with an address they don't own.
+    if (user.emailVerified === true && isComp(user.email)) {
       const c = user.customClaims || {};
       // Re-grant when the claim is MISSING **or EXPIRED**. Checking only
       // !c.subscribed left comp accounts stranded after a year: the claim keeps
