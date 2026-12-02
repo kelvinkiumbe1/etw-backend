@@ -1,4 +1,4 @@
-// Gumroad — hosted checkout + memberships. Replaces Pesapal/IntaSend entirely.
+// Gumroad — hosted checkout + memberships (the only payment provider).
 //
 // Configure with:
 //   GUMROAD_ACCESS_TOKEN       OAuth application access token (Gumroad → Settings
