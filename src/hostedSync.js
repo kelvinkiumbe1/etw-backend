@@ -156,7 +156,8 @@ async function healUnknownServer() {
 }
 
 // ── Worker side ────────────────────────────────────────────────────────────
-// Plan check per user, cached for one claim call. Auto-sync is Pro only: Pro
+// Plan check per user, cached for one claim call. Auto-sync is Pro (or a live
+// December MT5 trial, see src/trial.js): Pro
 // syncs up to three linked accounts (oldest first); Essential and a lapsed plan
 // hold every account (password kept) and re-check once a day, or at once on
 // an upgrade (recheck()).
@@ -165,8 +166,10 @@ async function planFor(uid, cache) {
   let p;
   try {
     const a = await access.accessFor(uid, null);
-    if (!a.active) p = { ok: false, reason: 'subscription_required' };
-    else if (!access.isPro(a)) p = { ok: false, reason: 'pro_required' };
+    // A free trial that has run out says so, rather than "renew" / "Pro feature".
+    const trialOver = !!a.mt5TrialEndsAt && a.mt5TrialEndsAt <= Date.now();
+    if (!a.active) p = { ok: false, reason: a.trial === 'full' ? 'trial_ended' : 'subscription_required' };
+    else if (!access.mt5Allowed(a)) p = { ok: false, reason: trialOver ? 'mt5_trial_ended' : 'pro_required' };
     else {
       const limit = 3;
       const mine = await store.db.collection(COL).where('uid', '==', uid).get();
@@ -202,6 +205,8 @@ const HOLD_MSG = {
   subscription_required: 'Sync is paused because your subscription is not active. It resumes automatically when you renew.',
   pro_required: 'Auto-sync is a Pro feature. Upgrade to Pro and syncing resumes automatically — no need to reconnect. Your imported trades are safe.',
   plan_limit: 'Pro syncs up to 3 MT5 accounts. Disconnect another account to sync this one.',
+  trial_ended: 'Your free trial has ended, so sync is paused. Choose a plan and it resumes automatically — no need to reconnect. Your imported trades are safe.',
+  mt5_trial_ended: 'Your free MT5 auto-sync trial has ended. Upgrade to Pro and syncing resumes automatically — no need to reconnect. Your imported trades are safe.',
 };
 
 // Claim up to `max` due accounts for this worker. Each is leased in its own

@@ -25,17 +25,26 @@ const ownerUid = (id) => String(id || '').split('__')[0];
 async function accessFor(uid, tokenClaims) {
   uid = ownerUid(uid);
   if (claimActive(tokenClaims)) {
-    return { active: true, plan: tokenClaims.plan || 'essential', expiresAt: tokenClaims.expiresAt || null };
+    return { active: true, plan: tokenClaims.plan || 'essential', expiresAt: tokenClaims.expiresAt || null,
+             trial: tokenClaims.trial || null, mt5TrialEndsAt: Number(tokenClaims.mt5TrialEndsAt) || null };
   }
   const user = await admin.auth().getUser(uid);
   // Verified only: anyone can sign up with an address they don't own.
   if (user.emailVerified === true && isComp(user.email)) return { active: true, plan: 'pro', comp: true };
   const c = user.customClaims || {};
-  return { active: claimActive(c), plan: c.plan || null, expiresAt: c.expiresAt || null };
+  return { active: claimActive(c), plan: c.plan || null, expiresAt: c.expiresAt || null,
+           trial: c.trial || null, mt5TrialEndsAt: Number(c.mt5TrialEndsAt) || null };
 }
 
 // Ultra includes everything in Pro. An expired plan is never Pro, whatever its name.
 const isPro = (a) => !!a && a.active === true && (a.plan === 'pro' || String(a.plan || '').toLowerCase() === 'ultra');
+
+// MT5 Direct auto-sync: Pro / Ultra, or a live plan with an unexpired MT5
+// trial (the December free trial: claim mt5TrialEndsAt, set only by
+// src/trial.js). Read through module.exports so server.js's Ultra-aware isPro
+// override applies here too.
+const mt5TrialLive = (a) => !!a && a.active === true && Number(a.mt5TrialEndsAt || 0) > Date.now();
+const mt5Allowed = (a) => module.exports.isPro(a) || mt5TrialLive(a);
 
 // Throwing variant for non-Express callers (e.g. the EA push path, which is
 // authed by an X-ETW-Key header rather than a Firebase token).
@@ -46,4 +55,4 @@ async function assertAccess(uid, { pro = false } = {}) {
   return a;
 }
 
-module.exports = { accessFor, assertAccess, isComp, isPro, claimActive, ownerUid, COMP_EMAILS };
+module.exports = { accessFor, assertAccess, isComp, isPro, claimActive, ownerUid, COMP_EMAILS, mt5Allowed, mt5TrialLive };
