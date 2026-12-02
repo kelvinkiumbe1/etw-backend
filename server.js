@@ -36,6 +36,7 @@ const email = require('./src/email');
 const access = require('./src/access');
 const tokens = require('./src/tokens');
 const aiGuard = require('./src/aiGuard');
+const trial = require('./src/trial');
 
 // ══ PLANS: Essential · Pro · Ultra ═══════════════════════════════════
 // Ultra includes everything in Pro, so every existing Pro gate (access.isPro,
@@ -125,13 +126,13 @@ tokens.init({
   // before the change never sync again until the user upgrades to Pro.
   onResume: async (uid, accountKey) => {
     if (await retireIfMetaApi(uid, accountKey)) return;
-    const g = await directPlanGate(uid);
+    const g = await directSyncGate(uid);
     if (g === 'pro') return mt5.resumeOne(uid, accountKey);
     if (g === 'locked') await holdDirectForPro(uid, accountKey);
   },
   onPull:   async (uid, accountKey) => {
     if (await retireIfMetaApi(uid, accountKey)) return;
-    const g = await directPlanGate(uid);
+    const g = await directSyncGate(uid);
     if (g === 'pro') return mt5.pullOnce(uid, accountKey);
     if (g === 'locked') await holdDirectForPro(uid, accountKey);
   },
@@ -221,6 +222,17 @@ async function directPlanGate(uid) {
   }
   catch (e) { console.warn('[mt5-pro] plan check failed for', uid, e.message); return 'unknown'; }
 }
+// MT5 Direct auto-sync: Pro, or a live plan with an unexpired December MT5
+// trial (src/trial.js). directPlanGate above stays Pro-only — risk
+// interventions (aiGuard) are a Pro feature a trial does not include.
+async function directSyncGate(uid) {
+  const g = await directPlanGate(uid);
+  if (g !== 'locked') return g;
+  try {
+    const a = await access.accessFor(ownerUid(uid), null);
+    return access.mt5Allowed(a) ? 'pro' : 'locked';
+  } catch (e) { console.warn('[mt5-pro] trial check failed for', uid, e.message); return 'unknown'; }
+}
 const PRO_HOLD_MSG = 'MT5 Direct auto-sync is on the Pro plan. Upgrade to Pro to resume syncing — your imported trades are safe.';
 // MetaApi-linked accounts only. Hosted accounts (engine: 'hosted') are open to
 // every plan and are gated by hostedSync.claim instead.
@@ -267,7 +279,7 @@ async function enforceDirectPlan(uid) {
 }
 async function enforceDirectPlanOne(uid) {
   hosted.recheck(uid).catch((e) => console.warn('[hosted] recheck failed for', uid, e.message));
-  const g = await directPlanGate(uid);
+  const g = await directSyncGate(uid);
   if (g === 'pro') return releaseDirectForPro(uid);
   if (g !== 'locked') return;
   const d = await db.collection('users').doc(uid).get().catch(() => null); const data = d && d.exists ? d.data() : {};
@@ -287,7 +299,7 @@ async function sweepDirectPlans() {
       .where('mt5Direct.status', 'in', ['connected', 'connecting', 'paused', 'error', 'depleted']).get();
     for (const doc of snap.docs) {
       checked++;
-      const g = await directPlanGate(doc.id);
+      const g = await directSyncGate(doc.id);
       if (g === 'locked') { await enforceDirectPlan(doc.id); held++; }
     }
   } catch (e) { console.warn('[mt5-pro] sweep failed:', e.message); }
@@ -484,7 +496,27 @@ async function requireUltra(req, res, next) {
 // own worker (src/hostedSync.js) instead of MetaApi, and retires legacy MetaApi
 // accounts the moment anything would touch them.
 // Auto-sync is a Pro feature on both engines (admin decision 2026-10-26).
-const requireDirectPlan = requirePro;
+// December 2026: an active plan with a live MT5 trial passes too, and an
+// eligible Essential subscriber's MT5 trial starts on their first connect
+// (startTrial). Everything else gets the same 402 as before.
+function directAccess({ startTrial }) {
+  return async (req, res, next) => {
+    try {
+      const a = await access.accessFor(req.uid, null);   // fresh claims: a trial may have started a moment ago
+      if (tokenPlan(req.token) === 'ultra' || access.isPro(a)) { req.access = Object.assign({}, a, a.active ? {} : { active: true, plan: 'ultra' }); return next(); }
+      if (!a.active) return res.status(402).json({ error: 'A subscription is required to use this feature.', code: 'subscription_required' });
+      if (access.mt5TrialLive(a)) { req.access = a; req.mt5Trial = true; return next(); }
+      if (startTrial) {
+        const offer = await trial.mt5OfferFor(req.uid, null, a);
+        if (offer.available) { req.access = a; req.mt5Trial = true; req.mt5TrialStart = true; return next(); }
+        if (offer.reason === 'unverified') return res.status(402).json({ error: 'Verify your email address to start your free MT5 auto-sync trial.', code: 'trial_unverified' });
+        if (a.mt5TrialEndsAt) return res.status(402).json({ error: 'Your free MT5 auto-sync trial has ended. Upgrade to Pro to keep MT5 accounts syncing automatically.', code: 'mt5_trial_ended', plan: a.plan || null });
+      }
+      return res.status(402).json({ error: 'This feature is on the Pro plan.', code: 'pro_required', plan: a.plan || null });
+    } catch (e) { console.error('directAccess:', e.message); res.status(500).json({ error: 'Access check failed.' }); }
+  };
+}
+const requireDirectPlan = directAccess({ startTrial: true });
 
 // Accounts in this journal account (other than the one being linked now) that
 // never completed a sync: no lastSyncAt on their status, never on MetaApi, and
@@ -538,6 +570,24 @@ app.post('/api/mt5-direct/connect', authLimiter, requireAuth, withSpace, require
   const accountKey = crypto.createHash('sha256')
     .update(String(platform || 'mt5') + '|' + String(login) + '|' + String(server).toLowerCase()).digest('hex').slice(0, 32);
   const accountLimit = 1;
+  // On a free trial an MT5 login auto-syncs for one person only — a fresh
+  // account each fortnight can't keep the same MT5 account syncing for free.
+  // Checked before an Essential subscriber's trial starts, so a refused login
+  // never uses up their trial.
+  if (req.mt5Trial) {
+    const owner = ownerUid(req.uid);
+    if (!(await trial.mt5LoginFree(owner, platform || 'mt5', login, server))) {
+      return res.status(409).json({ error: 'This MT5 account has already been synced on a free trial. Upgrade to Pro to auto-sync it.', code: 'trial_mt5_used' });
+    }
+    if (req.mt5TrialStart) {
+      const started = await trial.startMt5(req.uid).catch((e) => { console.warn('[trial] mt5 start:', e.message); return null; });
+      if (!started) return res.status(402).json({ error: 'This feature is on the Pro plan.', code: 'pro_required', plan: req.access.plan || null });
+      req.access = Object.assign({}, req.access, { mt5TrialEndsAt: started.endsAt });
+    }
+    if (!(await trial.claimMt5Login(owner, platform || 'mt5', login, server))) {
+      return res.status(409).json({ error: 'This MT5 account has already been synced on a free trial. Upgrade to Pro to auto-sync it.', code: 'trial_mt5_used' });
+    }
+  }
   const periodKey = String(req.access.expiresAt || req.access.periodStart || req.access.plan || 'active');
   // A previous attempt that never synced (wrong server name, wrong password,
   // broker unreachable…) is not a used account: free it so the trader can retry
@@ -567,7 +617,7 @@ app.post('/api/mt5-direct/connect', authLimiter, requireAuth, withSpace, require
         await mt5.removeAccount(req.duid, accountKey).catch((e) => console.warn('[hosted] MetaApi removal failed:', e.message));
       }
       await hosted.link(req.duid, { accountKey, login: String(login).trim(), password: String(password), server: String(server).trim(), platform, journalAccountId });
-      return res.json({ ok: true, status: 'connecting', accountKey, accountLimit, engine: 'hosted' });
+      return res.json({ ok: true, status: 'connecting', accountKey, accountLimit, engine: 'hosted', ...(req.mt5Trial ? { trialEndsAt: req.access.mt5TrialEndsAt || null, trialStarted: !!req.mt5TrialStart } : {}) });
     } catch (e) {
       console.error('hosted link:', e.message);
       if (reservation && reservation.reservedNewPeriodSlot) await mt5.releaseNewPeriodSlot(req.duid, accountKey, periodKey).catch(() => {});
@@ -652,7 +702,7 @@ app.post('/api/mt5/servers/seen', authLimiter, requireAuth, withSpace, async (re
 });
 // Daily mode is the only supported direct-sync mode. This endpoint remains for
 // old clients that may still send a mode preference.
-app.post('/api/mt5-direct/mode', authLimiter, requireAuth, withSpace, requirePro, async (req, res) => {
+app.post('/api/mt5-direct/mode', authLimiter, requireAuth, withSpace, directAccess({ startTrial: false }), async (req, res) => {
   const mode = String((req.body && req.body.mode) || '').toLowerCase();
   if (mode !== 'daily') return res.status(400).json({ error: "only daily sync is supported" });
   const accountKey = String((req.body && req.body.accountKey) || 'legacy');
@@ -2230,6 +2280,8 @@ async function grantSubscription(uid, plan, cycle, extra = {}, keepExpiresAt = 0
     }
 
     const claims = Object.assign({}, prevClaims, { subscribed: true, plan, expiresAt });
+    // A paid grant ends a free trial; mt5TrialEndsAt keeps its own end date.
+    delete claims.trial; delete claims.trialEndsAt;
     await admin.auth().setCustomUserClaims(uid, claims);
 
     const doc = { subscription: { plan, cycle, status: 'active', expiresAt, startedAt, updatedAt: Date.now(), ...extra } };
@@ -2299,7 +2351,7 @@ async function syncBrevoContact(uid, opts) {
       FIRSTNAME: name.split(' ')[0] || '',
       LASTNAME: name.split(' ').slice(1).join(' '),
       PLAN: a.active ? (a.plan || 'essential') : 'none',
-      STATUS: a.active ? 'active' : 'inactive',
+      STATUS: a.active ? (a.trial === 'full' ? 'trial' : 'active') : 'inactive',
       CYCLE: sub.cycle || '',
       EXPIRES_AT: ymd(a.expiresAt || sub.expiresAt),
       SUBSCRIBED_ON: ymd(sub.startedAt),
@@ -2446,7 +2498,9 @@ app.all('/api/cron/subscriptions', authLimiter, async (req, res) => {
     catch (e) { gumroadSweep = { error: e.message }; }
     let mt5Pro = null;
     try { mt5Pro = await sweepDirectPlans(); } catch (e) { mt5Pro = { error: e.message }; }
-    res.json({ ok: true, ...r, gumroad: gumroadSweep, mt5Pro });
+    let trials = null;
+    try { trials = await trial.sweep(); } catch (e) { trials = { error: e.message }; }
+    res.json({ ok: true, ...r, gumroad: gumroadSweep, mt5Pro, trials });
   } catch (e) {
     console.error('cron/subscriptions:', e.message);
     res.status(500).json({ error: 'sweep failed' });
@@ -2643,7 +2697,7 @@ async function settleGumroadSale(saleId, ping) {
     const s2 = await db.collection('users').doc(uid).get();
     const cur2 = (s2.exists && s2.data().subscription) || {};
     const prevExp = Number(c2.expiresAt || 0);
-    if (!recurring && subscriptionId && !cur2.comp && c2.subscribed && c2.plan === plan
+    if (!recurring && subscriptionId && !cur2.comp && c2.subscribed && c2.trial !== 'full' && c2.plan === plan
         && prevExp > Date.now() && cur2.subscriptionId !== subscriptionId) {
       keepUntil = prevExp + (PLAN_DAYS[cycle] || 31) * DAY_MS;
     }
@@ -2918,7 +2972,7 @@ async function getOrCreateReferralCode(uid) {
 // Has this account EVER paid (or been granted) access? Then it can't be referred.
 async function hasEverBeenCustomer(uid, userRecord) {
   const c = (userRecord && userRecord.customClaims) || {};
-  if (c.subscribed) return true;
+  if (c.subscribed && c.trial !== 'full') return true;   // a free trial is not a purchase
   const u = await db.collection('users').doc(uid).get();
   const sub = (u.exists && u.data().subscription) || {};
   if (sub.startedAt || sub.saleId || sub.provider || sub.comp || sub.status === 'active' || sub.status === 'revoked') return true;
@@ -2942,7 +2996,9 @@ async function adjustReferralBonus(uid, days, why) {
     const deltaMs = days * REFERRAL_DAY_MS;
     const earned = Math.max(0, Number(r.earnedDays || 0) + days);
 
-    if (c.subscribed && Number(c.expiresAt) > now) {
+    // During a free trial the days are banked for the first paid period, not
+    // added to the trial.
+    if (c.subscribed && Number(c.expiresAt) > now && c.trial !== 'full') {
       const expiresAt = Math.max(now, Number(c.expiresAt) + deltaMs);
       await admin.auth().setCustomUserClaims(uid, Object.assign({}, c, { expiresAt }));
       const bonusMs = Math.max(0, Number(r.bonusMs || 0) + deltaMs);
@@ -3564,6 +3620,7 @@ app.get('/api/admin/user', authLimiter, requireAdmin, async (req, res) => {
       comp: access.isComp(user.email),
       access: a.active, plan: a.plan || null, pro: access.isPro(a),
       expiresAt: a.expiresAt || null, expiresOn: ymd(a.expiresAt),
+      trial: a.trial || null, mt5TrialEndsAt: a.mt5TrialEndsAt || null,
       subscription: sub,
     });
   } catch (e) {
@@ -3688,6 +3745,12 @@ app.get('/api/subscribe/me', requireAuth, async (req, res) => {
     // page explains this next to the button.
     if (a.active && p !== 'ultra') out.upgrade = { via: 'gumroad', to: out.pro ? 'ultra' : 'pro' };
 
+    // Free trial: running / ended / on offer (src/trial.js).
+    try {
+      Object.assign(out, await trial.statusFor(req.uid, user, a));
+      if (out.trial) trial.remindLazy(req.uid).catch(() => {});
+    } catch (e) { console.warn('subscribe/me trial:', e.message); }
+
     // Auto-renew state for Settings / the plans page. nextChargeAt is the next
     // automatic charge (same calendar day each month / quarter / year).
     if (subDoc.subscriptionId && !subDoc.comp) {
@@ -3713,6 +3776,24 @@ app.get('/api/subscribe/me', requireAuth, async (req, res) => {
   } catch (e) {
     console.error('subscribe/me:', e.message);
     res.status(500).json({ error: 'Lookup failed.' });
+  }
+});
+
+// ── Free trial (December campaign) — see src/trial.js ─────────────────
+trial.init({ db, withUidLock, emailShell, appUrl: APP_URL, enforceDirectPlan, syncBrevoContact });
+// Start the 14-day Essential + MT5 auto-sync trial. Everything is decided
+// here: who qualifies, the end date and the claims. The client only asks.
+app.post('/api/trial/start', authLimiter, requireAuth, async (req, res) => {
+  try {
+    // req.ip, not the first X-Forwarded-For entry: that one is whatever the
+    // client sent; req.ip is what Render's proxy saw (trust proxy = 1).
+    const r = await trial.startFull(req.uid, { deviceId: req.body && req.body.deviceId, ip: req.ip || '' });
+    // refresh:true — the client must fetch a new ID token so Firestore sees the claim.
+    res.json({ ok: true, endsAt: r.endsAt, days: r.days, refresh: true });
+  } catch (e) {
+    if (e.status) return res.status(e.status).json({ ok: false, error: e.message, code: e.code });
+    console.error('trial/start:', e.message);
+    res.status(500).json({ ok: false, error: 'Could not start your trial. Please try again.' });
   }
 });
 

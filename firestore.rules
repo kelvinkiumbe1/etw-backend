@@ -941,6 +941,20 @@ service cloud.firestore {
     }
 
     // ══════════════════════════════════════════════════
+    //  FREE TRIALS — server-owned (Admin SDK only)
+    // ══════════════════════════════════════════════════
+    //  trials/{uid}, trialKeys/{email hash}, trialMt5/{MT5 account},
+    //  trialDevices/{device hash}, trialIps/{network hash}: who has had the free
+    //  trial, so nobody gets a second one. A trial itself is just the
+    //  usual Essential claim (subscribed / plan / expiresAt) written by the
+    //  backend, so every rule above already treats it as Essential — never Pro.
+    match /trials/{id} { allow read, write: if false; }
+    match /trialKeys/{id} { allow read, write: if false; }
+    match /trialMt5/{id} { allow read, write: if false; }
+    match /trialDevices/{id} { allow read, write: if false; }
+    match /trialIps/{id} { allow read, write: if false; }
+
+    // ══════════════════════════════════════════════════
     //  ACCOUNT DELETIONS — signed exit forms (Settings › Delete account)
     // ══════════════════════════════════════════════════
     //  Doc id = the leaving user's uid. The user creates it (with their
