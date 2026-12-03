@@ -1495,6 +1495,11 @@ app.get('/api/market/twelvedata', marketLimiter, requireAuth, requireSub, async 
   ['symbol', 'interval', 'outputsize', 'order', 'start_date', 'end_date'].forEach((k) => {
     if (q[k] != null && q[k] !== '') p.set(k, String(q[k]));
   });
+  // The app asks for UTC. Without it Twelve Data stamps bars — and reads start_date /
+  // end_date — in the market's own clock (forex & gold: Australia/Sydney), which put
+  // trades on candles from hours earlier. Only 'UTC', 'Exchange' or an IANA zone name.
+  const tz = String(q.timezone || '').trim();
+  if (tz && (tz === 'UTC' || tz === 'Exchange' || /^[A-Za-z]+(?:\/[A-Za-z0-9_+\-]+){1,2}$/.test(tz))) p.set('timezone', tz);
   if (!p.get('symbol') || !p.get('interval')) return res.status(400).json({ error: 'symbol and interval are required' });
 
   // Cache key = the normalised query WITHOUT the apikey (added below).
@@ -1508,16 +1513,23 @@ app.get('/api/market/twelvedata', marketLimiter, requireAuth, requireSub, async 
     const r = await fetch('https://api.twelvedata.com/time_series?' + p.toString());
     const text = await r.text();
     // Only cache genuinely good payloads — never rate-limit (429) or error responses.
-    let ok = r.ok;
-    if (ok) { try { const j = JSON.parse(text); if (!j || j.status === 'error' || !Array.isArray(j.values) || !j.values.length) ok = false; } catch (_) { ok = false; } }
+    let ok = r.ok, body = text;
+    if (ok) {
+      try {
+        const j = JSON.parse(text);
+        if (!j || j.status === 'error' || !Array.isArray(j.values) || !j.values.length) ok = false;
+        // Say which clock the bar times are on, so the app can place them on the UTC timeline.
+        else if (p.get('timezone') && p.get('timezone') !== 'Exchange') { j.meta = Object.assign({}, j.meta, { etw_timezone: p.get('timezone') }); body = JSON.stringify(j); }
+      } catch (_) { ok = false; }
+    }
     if (ok) {
       // Immutable if the requested window ends in the past; else short TTL (last bar still forming).
       const endMs  = Date.parse(String(q.end_date || '').replace(' ', 'T') + 'Z');
       const isPast = isFinite(endMs) && endMs < Date.now() - 2 * 60 * 1000;
-      mktSet(cacheKey, text, r.status, isPast ? 30 * 24 * 3600 * 1000 : 60 * 1000);
+      mktSet(cacheKey, body, r.status, isPast ? 30 * 24 * 3600 * 1000 : 60 * 1000);
     }
     res.set('X-Cache', 'MISS');
-    res.status(r.status).type('application/json').send(text);
+    res.status(r.status).type('application/json').send(body);
   } catch (e) { console.error('twelvedata proxy:', e.message); res.status(502).json({ error: 'Market-data upstream error.' }); }
 });
 
