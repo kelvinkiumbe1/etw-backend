@@ -75,6 +75,22 @@ function money(t) {
   return { gross: r2(gross), commission, swap, fee, net };
 }
 
+// MT5 chart period from EA v1.08 ("M15", "H1", "D1"…) → the journal's Entry
+// timeframe values ("15M", "1H", "Daily"…), the same ones Add Trade offers.
+const TF_MIN = new Set([1, 2, 3, 4, 5, 6, 10, 12, 15, 20, 30]);
+const TF_HOUR = new Set([1, 2, 3, 4, 6, 8, 12]);
+function journalTf(v) {
+  const s = String(v || '').trim().toUpperCase();
+  let m = /^M(\d{1,2})$/.exec(s);
+  if (m) return TF_MIN.has(+m[1]) ? (+m[1]) + 'M' : '';
+  m = /^H(\d{1,2})$/.exec(s);
+  if (m) return TF_HOUR.has(+m[1]) ? (+m[1]) + 'H' : '';
+  if (s === 'D1') return 'Daily';
+  if (s === 'W1') return 'Weekly';
+  if (s === 'MN1' || s === 'MN') return 'Monthly';
+  return '';
+}
+
 function normalize(t, uid, accountId) {
   const openMs = Number(t.tradeDate) || Date.now();
   const m = money(t);
@@ -83,6 +99,9 @@ function normalize(t, uid, accountId) {
   // $1.40 commission lost money).
   const result = pnl > 0.004 ? 'WIN' : pnl < -0.004 ? 'LOSS' : 'BREAKEVEN';
   const off = Number(t.serverGmtOffset);
+  // The timeframe of the chart the order was sent from (EA v1.08+): fills the
+  // trade's Entry timeframe and tags it, as if the trader had picked it.
+  const tf = journalTf(t.entryTf);
   return {
     uid,
     pair: String(t.pair || ''),
@@ -105,6 +124,7 @@ function normalize(t, uid, accountId) {
     // terminal-clock times above can be placed on a real timeline if ever needed.
     ...(Number.isFinite(off) && Math.abs(off) <= 14 * 3600 ? { brokerUtcOffsetMin: Math.round(off / 60) } : {}),
     session: t.session || getSessionFromTime(openMs),
+    ...(tf ? { timeframe: tf, entryTfSource: 'mt5-chart', tags: [tf] } : {}),
     ticket: String(t.ticket || ''),
     positionId: t.positionId ? String(t.positionId) : '',
     source: 'mt5-ea', rr: '', notes: '', rules: '', psychology: '', model: '',
@@ -218,7 +238,9 @@ async function push(key, trades, meta, cash) {
       seen.add(t.ticket);
       return true;
     });
-  if (k.hosted) docs.forEach(t => { t.mt5AccountKey = k.accountKey; });
+  // Hosted runs log in with the investor password on our own terminal: nobody
+  // trades from it, so its charts say nothing about the trader's timeframe.
+  if (k.hosted) docs.forEach(t => { t.mt5AccountKey = k.accountKey; delete t.timeframe; delete t.entryTfSource; delete t.tags; });
   // Deposits / withdrawals / credits from EA v1.06+ (balance-type deals).
   if (Array.isArray(cash) && cash.length) {
     const cdocs = cash.slice(0, 500).map((c) => {
@@ -311,6 +333,7 @@ async function positions(key, list, meta) {
     sl: num(p.sl), tp: num(p.tp),
     pnl: num(p.profit != null ? p.profit : p.pnl), swap: num(p.swap),
     openTime: String(p.time || p.openTime || '').slice(0, 25),
+    ...(!k.hosted && journalTf(p.entryTf) ? { tf: journalTf(p.entryTf) } : {}),
   })).filter((p) => p.id && p.pair);
   const slot = 'k' + require('crypto').createHash('sha256').update(String(key)).digest('hex').slice(0, 16);
   await store.db.collection('brokerPositions').doc(k.uid).set({
@@ -331,4 +354,4 @@ async function positions(key, list, meta) {
   return clean.length;
 }
 
-module.exports = { register, registerHosted, revoke, push, positions };
+module.exports = { register, registerHosted, revoke, push, positions, _test: { normalize, journalTf } };
