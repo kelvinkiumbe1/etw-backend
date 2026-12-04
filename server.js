@@ -3349,10 +3349,135 @@ const WINBACK_FEATURES = [
 ];
 const firstName = (n) => escapeHtml(String(n || '').trim().split(/\s+/)[0] || '');
 
+
+// ── ETW Journal Trading Bootcamp (December 2026) ─────────────────────
+// Two announcements: 'bootcamp-2026-12' to paying members, and
+// 'bootcamp-2026-12-others' to everyone else (past subscribers, then people
+// who never subscribed — the win-back audience). The wording follows the
+// registration window on the day each email is sent, and nothing sends once
+// registration has closed or while BOOTCAMP_URL (the Gumroad checkout) is unset.
+const BOOTCAMP = {
+  hero: process.env.BOOTCAMP_HERO_URL || 'https://etwjournal.space/assets/etw-email-bootcamp-hero.jpg',
+  card: process.env.BOOTCAMP_CARD_URL || 'https://etwjournal.space/assets/etw-email-bootcamp-card.jpg',
+  closesAt: Date.parse(process.env.BOOTCAMP_CLOSES || '2026-12-11T23:59:59+03:00'),
+};
+const bootcampUrl = () => String(process.env.BOOTCAMP_URL || '').trim();
+function bootcampMissing() {
+  const u = bootcampUrl();
+  if (!/^https:\/\/\S+$/.test(u)) return 'Set BOOTCAMP_URL on Render to the bootcamp’s Gumroad checkout link (https://…), then try again. Nothing was sent.';
+  if (!isFinite(BOOTCAMP.closesAt)) return 'BOOTCAMP_CLOSES is not a valid date (use e.g. 2026-12-11T23:59:59+03:00). Nothing was sent.';
+  return '';
+}
+function bootcampWindow(now) {
+  const t = now || Date.now(), c = BOOTCAMP.closesAt, tz = 'Africa/Nairobi';
+  const fmt = (o) => new Intl.DateTimeFormat('en-GB', Object.assign({ timeZone: tz }, o)).format(new Date(c));
+  const day = (ms) => Date.parse(new Intl.DateTimeFormat('en-CA', { timeZone: tz }).format(new Date(ms)));   // YYYY-MM-DD in EAT
+  return { open: t <= c, daysLeft: Math.round((day(c) - day(t)) / 86400000), weekday: fmt({ weekday: 'long' }), date: fmt({ day: 'numeric', month: 'long' }) };
+}
+function bootcampSubject() {
+  const w = bootcampWindow();
+  if (w.daysLeft <= 0) return 'Bootcamp registration closes tonight at 23:59';
+  if (w.daysLeft === 1) return 'Bootcamp registration closes tomorrow night';
+  return 'Go through your trades with a verified ETW mentor';
+}
+const BOOTCAMP_TOPICS = [
+  ['Trading technicals', 'structure, liquidity, fair value gaps and session timing, on your own charts'],
+  ['Building an edge', 'a written model with entry, exit and invalidation rules you can test'],
+  ['Risk management coaching', 'position sizing, loss limits and getting through losing streaks'],
+  ['Trading psychology and discipline', 'finding revenge trading and overtrading in your own record'],
+  ['Journaling and journal reviews', 'mentors go through your ETW Journal with you: what to keep, cut and fix'],
+  ['Backtesting help', 'testing a setup honestly, on a sample big enough to mean something'],
+  ['Prop firm trading guidance', 'drawdown rules, consistency requirements and a plan for your challenge'],
+];
+const BOOTCAMP_FEATURES = [
+  ['Trades sync themselves.', 'MT5, MT4, cTrader, TradeLocker, DXtrade, Bybit and more, with your past history imported.'],
+  ['See where you make and lose money.', 'P&amp;L calendar, win rate, profit factor and drawdown by day, week and month.'],
+  ['Playbooks, notes and backtesting.', 'Write your model down, test it, and track how you follow it.'],
+  ['ETW AI reads your journal.', 'Ask about your trades and it points out the patterns behind wins and losses (Pro and Ultra).'],
+];
+// seg: 'member' | 'lapsed' | 'never'. ctx.plan (members) tailors the ETW AI line.
+function bootcampEmail(seg, name, unsub, ctx) {
+  const url = escapeHtml(bootcampUrl()), nm = firstName(name), w = bootcampWindow();
+  const plan = String((ctx && ctx.plan) || '').toLowerCase();
+  const P = (s, mb) => `<p style="margin:0 0 ${mb == null ? 16 : mb}px">${s}</p>`;
+  const H = (s) => `<h2 style="margin:0 0 12px;font-size:21px;line-height:1.3;color:#1d1530">${s}</h2>`;
+  const bc = '<b>ETW Journal Trading Bootcamp</b> is one month with a verified ETW mentor who goes through your charts and the trades in your journal with you. You’ll cover:';
+  const intro = seg === 'member'
+    ? P('Your journal already shows what you do. The hard part is knowing what to change, and that’s what this is for.') + P('The ' + bc, 10)
+    : seg === 'lapsed'
+      ? P('Your ETW Journal is exactly as you left it: your trades, notes and playbooks are all still there.') + P('This month there’s a new reason to open it. The ' + bc, 10)
+      : P('You signed up for ETW Journal but haven’t picked a plan yet.') + P('This month we’re opening something new. The ' + bc, 10);
+  const topics = '<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;margin:0 0 14px">' + BOOTCAMP_TOPICS.map(([b, s]) =>
+    `<tr><td valign="top" style="width:26px;padding:8px 0 0"><span style="display:inline-block;width:12px;height:12px;border-radius:2px;background:#22B5C9"></span></td>
+     <td style="padding:4px 0 6px;font-size:15px;line-height:1.5;color:#3b3452"><b style="color:#1d1530">${b}</b>: ${s}</td></tr>`).join('') + '</table>';
+  const cell = (lbl, val, sub, color, border) => `<td width="33%" align="center" valign="top" style="padding:16px 4px;${border ? 'border-left:1px solid #eeeaf7;' : ''}">
+     <div style="font-size:13px;color:#8a84a3">${lbl}</div><div style="font-size:20px;font-weight:800;color:${color};margin:4px 0 2px;white-space:nowrap">${val}</div><div style="font-size:13px;color:#8a84a3">${sub}</div></td>`;
+  const stats = `<table role="presentation" cellpadding="0" cellspacing="0" style="width:100%;border:1px solid #eeeaf7;border-radius:14px;margin:6px 0 16px"><tr>
+     ${cell('Price', '$40', 'one-time', '#C8973A', false)}${cell('Duration', '1 month', 'monthly intake', '#1d1530', true)}${cell('Mentors', 'Verified', 'by ETW Journal', '#1d1530', true)}</tr></table>`;
+  const when = w.daysLeft <= 0 ? ' That’s today.' : w.daysLeft === 1 ? ' That’s tomorrow.' : '';
+  const notice = `<div style="background:#F2EFFA;border-radius:12px;padding:14px 16px;font-size:14.5px;line-height:1.55;color:#3b3452;margin:0 0 22px"><b style="color:#1d1530">Registration closes ${escapeHtml(w.weekday)} ${escapeHtml(w.date)}, 23:59 EAT.</b>${when} The next intake opens on the 1st of next month.</div>`;
+  const btn = (label, href, outline) => `<table role="presentation" cellpadding="0" cellspacing="0" align="center" style="margin:0 auto"><tr><td align="center" style="border-radius:12px;${outline ? 'border:2px solid #C9BEFF;' : 'background:#6D4AFF;'}">
+     <a href="${href}" style="display:inline-block;padding:${outline ? '12px 32px' : '14px 34px'};font-weight:700;font-size:16px;color:${outline ? '#6D4AFF' : '#ffffff'};text-decoration:none;border-radius:12px">${label}</a></td></tr></table>`;
+  const register = btn('Register for the bootcamp', url) + '<p style="margin:8px 0 22px;text-align:center;font-size:13px;color:#6b6585">Secure checkout on Gumroad.</p>';
+  const card = `<a href="${url}" style="display:block;margin:0 0 16px"><img src="${BOOTCAMP.card}" width="532" alt="Your trades, reviewed by people who trade. $40 for the full month." style="display:block;width:100%;height:auto;border:0;border-radius:14px"></a>`;
+  const starts = P('<b>How it starts:</b> register on Gumroad, then open your Gumroad library and tap <b>GO TO BOOTCAMP</b>. You’ll message the ETW team on WhatsApp, and we’ll match you with a mentor and plan your month around your trading.', 22);
+  const hr = '<div style="border-top:1px solid #eeeaf7;margin:4px 0 22px"></div>';
+  let tail;
+  if (seg === 'member') {
+    const ai = plan === 'pro' || plan === 'ultra'
+      ? 'Between sessions, ETW AI can go through your journal and show which setups, sessions and days cost you money. It’s included in your ' + (plan === 'ultra' ? 'Ultra' : 'Pro') + ' plan.'
+      : 'Between sessions, ETW AI can go through your journal and show which setups, sessions and days cost you money. It comes with <b>Pro</b> and <b>Ultra</b>.';
+    tail = H('Before your first session')
+      + P('Your mentor works from what’s in your journal, so make sure your accounts are syncing and tag the setups you trade. The more trades carry a setup and a short note, the more specific the feedback.')
+      + P(ai, 20) + btn('Open my journal', APP_URL + '/journal.html', true)
+      + (plan === 'pro' || plan === 'ultra' ? '<div style="height:24px"></div>' : `<p style="margin:10px 0 24px;text-align:center;font-size:13px;color:#6b6585"><a href="${APP_URL}/payment" style="color:#6D4AFF">Upgrade to Pro or Ultra</a> for ETW AI.</p>`);
+  } else {
+    tail = (seg === 'lapsed'
+      ? H('Reactivate your plan before you start') + P('Your mentor reviews the trades in your journal, so your account needs to be syncing again. When you come back you have:', 4)
+      : H('Start journaling now') + P('Your mentor reviews the trades in your journal. Pick a plan and connect your trading account now, and you’ll have real trades to work through by your first session. ETW Journal gives you:', 4))
+      + featureRows(BOOTCAMP_FEATURES) + '<div style="height:14px"></div>'
+      + btn(seg === 'lapsed' ? 'Reactivate my plan' : 'Choose my plan', APP_URL + '/payment')
+      + '<p style="margin:8px 0 24px;text-align:center;font-size:13px;color:#6b6585">Plans from $7 a month. Cancel any time.</p>';
+  }
+  const why = seg === 'member' ? 'You’re getting this because you have an ETW Journal plan.'
+    : seg === 'lapsed' ? 'You’re getting this because you had an ETW Journal plan.' : 'You’re getting this because you created an ETW Journal account.';
+  const pre = seg === 'member' ? 'A verified ETW mentor goes through your charts and your journal with you. $40 for the month.'
+    : seg === 'lapsed' ? 'Your journal is still here, and this month a verified mentor can go through it with you.'
+    : 'One month with a verified ETW mentor, working from your own trades.';
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"></head>
+<body style="margin:0;padding:0;background:#F2EFFA"><div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">${escapeHtml(pre)}&#8199;&#65279;&#847;&#8199;&#65279;&#847;</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#F2EFFA"><tr><td align="center" style="padding:24px 12px">
+<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:#ffffff;border-radius:18px;overflow:hidden;font-family:Inter,system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;color:#1d1530">
+<tr><td style="background:#170A33;padding:0"><a href="${url}" style="display:block"><img src="${BOOTCAMP.hero}" width="600" alt="ETW Journal Trading Bootcamp: four weeks with verified mentors, $40, beginner and intermediate" style="display:block;width:100%;max-width:600px;height:auto;border:0"></a></td></tr>
+<tr><td style="padding:30px 34px 4px;font-size:16px;line-height:1.6">
+${P('Hi' + (nm ? ' ' + nm : '') + ',')}${intro}${topics}${P('It’s aimed at beginner and intermediate traders.', 14)}${stats}${notice}${register}${card}${starts}${hr}${tail}
+</td></tr>
+<tr><td style="padding:18px 34px 26px;border-top:1px solid #eeeaf7;font-size:12px;line-height:1.6;color:#8a84a3">
+<p style="margin:0 0 12px"><b style="color:#6b6585">Disclaimer.</b> The ETW Journal Trading Bootcamp is education and coaching only, not financial, investment or trading advice. Trading forex, indices, commodities, crypto and other leveraged products carries a high level of risk, and you can lose some or all of your capital. Past results don’t guarantee future results, and we don’t guarantee profits or passing any prop firm challenge. Mentors never trade for you, manage your money or ask for your passwords.</p>
+${why}${unsub ? ` <a href="${unsub}" style="color:#8a84a3">Unsubscribe from product updates</a>.` : ''}<br>Sent by ETW Journal, <a href="https://etwjournal.space" style="color:#8a84a3">etwjournal.space</a>
+</td></tr></table></td></tr></table></body></html>`;
+}
+
 // audience: 'active' = paying members now · 'lapsed' = their plan ended (not refunds, not comp)
 //           'winback' = every account without a live plan: past subscribers + people who never subscribed.
 //           html(name, unsub, ctx) gets ctx.lapsed so each group reads the right copy.
 const ANNOUNCEMENTS = {
+  'bootcamp-2026-12': {
+    audience: 'active',
+    unsubscribe: true,
+    requires: bootcampMissing,
+    closed: () => !bootcampWindow().open,
+    subject: () => bootcampSubject(),
+    html: (name, unsub, ctx) => bootcampEmail('member', name, unsub, ctx),
+  },
+  'bootcamp-2026-12-others': {
+    audience: 'winback',
+    unsubscribe: true,
+    requires: bootcampMissing,
+    closed: () => !bootcampWindow().open,
+    subject: () => bootcampSubject(),
+    html: (name, unsub, ctx) => bootcampEmail(ctx && ctx.lapsed ? 'lapsed' : 'never', name, unsub, ctx),
+  },
   'winback-2026-11': {
     audience: 'winback',
     unsubscribe: true,
@@ -3521,6 +3646,10 @@ app.post('/api/admin/announce', authLimiter, requireAdmin, async (req, res) => {
   const A = ANNOUNCEMENTS[id];
   if (!A) return res.status(400).json({ error: 'unknown announcement id', ids: Object.keys(ANNOUNCEMENTS) });
   const send = b.send === true;
+  // Campaign guards: a missing setting blocks previews and sends (dry runs still
+  // count the audience), and a closed registration window blocks sends.
+  if ((send || b.testTo) && A.requires) { const why = A.requires(); if (why) return res.status(503).json({ error: why }); }
+  if (send && A.closed && A.closed()) return res.status(409).json({ error: 'Registration has closed, so nothing was sent.', closed: true });
   const batch = Math.min(Math.max(parseInt(b.limit, 10) || 100, 1), 300);
   if (send && !email.configured()) return res.status(503).json({ error: 'Brevo is not configured (BREVO_API_KEY / BREVO_SENDER).' });
   // {"testTo":"you@example.com"} sends this one email to that address only, so you can see it in a real inbox first.
@@ -3528,7 +3657,7 @@ app.post('/api/admin/announce', authLimiter, requireAdmin, async (req, res) => {
   if (testTo) {
     let link = '';
     if (A.unsubscribe) { try { link = await unsubUrl((await admin.auth().getUserByEmail(testTo)).uid); } catch (e) { link = backendBase() + '/api/email/unsubscribe?u=test&t=test'; } }
-    const tctx = { lapsed: b.testLapsed !== false };
+    const tctx = { lapsed: b.testLapsed !== false, plan: String(b.testPlan || '') };
     const r = await email.sendEmailVerbose({ to: testTo, toName: '', subject: typeof A.subject === 'function' ? A.subject(tctx) : A.subject, html: A.html(String(b.testName || ''), link, tctx),
       headers: link ? { 'List-Unsubscribe': '<' + link + '>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } : undefined });
     return res.status(r.ok ? 200 : 502).json({ id, test: true, to: testTo, ...r });
@@ -3549,7 +3678,9 @@ app.post('/api/admin/announce', authLimiter, requireAdmin, async (req, res) => {
       if (!user.email || user.disabled) { out.skipped++; continue; }
       if (!send) { if (out.sample.length < 20) out.sample.push(user.email + (A.audience === 'winback' ? (doc.lapsed ? ' (past plan)' : ' (never subscribed)') : '')); continue; }
       const link = A.unsubscribe ? await unsubUrl(doc.id) : '';
-      const ctx = { lapsed: !!doc.lapsed };
+      // Members (Firestore docs) carry their plan; win-back items carry .lapsed.
+      const subOf = typeof doc.data === 'function' ? ((doc.data() || {}).subscription || {}) : {};
+      const ctx = { lapsed: !!doc.lapsed, plan: String(subOf.plan || '') };
       const r = await email.sendEmailVerbose({ to: user.email, toName: user.displayName || '', subject: typeof A.subject === 'function' ? A.subject(ctx) : A.subject, html: A.html(user.displayName || '', link, ctx),
         headers: link ? { 'List-Unsubscribe': '<' + link + '>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } : undefined });
       if (r.ok) {
