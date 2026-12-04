@@ -30,6 +30,7 @@ const bybit = require('./src/connectors/bybit');
 const ibkr = require('./src/connectors/ibkr');
 const cashflows = require('./src/cashflows');
 const gumroad = require('./src/gumroad');
+const linkPreview = require('./src/linkPreview');
 const mt5ea = require('./src/connectors/mt5ea');
 const hosted = require('./src/hostedSync');
 const email = require('./src/email');
@@ -340,6 +341,7 @@ const authLimiter   = rl(15 * 60 * 1000, 40, 'Too many attempts. Please wait a f
 const eaLimiter     = rl(60 * 1000, 120, 'Too many requests, please slow down.');
 const aiLimiter     = rl(60 * 1000, 20,  'Too many AI requests, please wait a moment.');
 const marketLimiter = rl(60 * 1000, 60,  'Too many market-data requests, please wait.');
+const previewLimiter = rl(60 * 1000, 30, 'Too many link previews, please wait a moment.');
 // Webhooks: every posted sale id costs a Firestore read + a Gumroad API call,
 // so cap the rate — Gumroad's real traffic (sales + retries) sits far below this.
 const webhookLimiter = rl(60 * 1000, 60, 'Too many requests.');
@@ -1485,6 +1487,21 @@ function mktSet(k, body, status, ttlMs) {
 }
 
 // requireSub, not requirePro: this endpoint feeds BOTH Trade Replay (Pro) and
+// ETW University: the card for a YouTube or Telegram channel a mentor shares (name, picture,
+// followers, latest uploads). Signed-in users only; the server fetches nothing but
+// youtube.com and t.me (see src/linkPreview.js), and returns only public page details.
+app.get('/api/link-preview', previewLimiter, requireAuth, async (req, res) => {
+  try {
+    const data = await linkPreview.preview(String(req.query.url || ''));
+    res.set('Cache-Control', 'private, max-age=3600');
+    res.json({ ok: true, preview: data });
+  } catch (e) {
+    if (e && (e.code === 'bad_link' || e.code === 'no_channel')) return res.status(400).json({ error: e.message, code: e.code });
+    if (e && e.status === 404) return res.status(404).json({ error: 'No channel at that link.', code: 'not_found' });
+    res.status(502).json({ error: 'Couldn\'t read that channel right now. Try again in a minute.', code: 'fetch_failed' });
+  }
+});
+
 // Backtesting (Essential). Gating it at all is what stops the open internet —
 // and a pirated frontend — from spending our Twelve Data credits.
 app.get('/api/market/twelvedata', marketLimiter, requireAuth, requireSub, async (req, res) => {

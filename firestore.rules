@@ -860,6 +860,25 @@ service cloud.firestore {
       allow delete: if (isAuthed() && request.auth.uid == uid) || isAdmin();
     }
 
+    // What a mentor shares in ETW University besides lessons and playbooks:
+    // uniChannels/{mentor uid} = { journalSid, links: [{ kind, url, title, image, desc,
+    // handle, stat, latest }], updatedAt }. journalSid must be the mentor's OWN public
+    // journal (members open it in publicShares, which stays members-only). Links are
+    // YouTube / Telegram channel cards; the page escapes and re-checks every field.
+    match /uniChannels/{uid} {
+      allow read: if hasSub() || isMentorEmail() || isAdmin();
+      allow create, update: if isMentorEmail() && request.auth.uid == uid
+                    && request.resource.data.keys().hasOnly(['journalSid', 'links', 'updatedAt'])
+                    && request.resource.data.updatedAt is int
+                    && request.resource.data.get('links', []) is list
+                    && request.resource.data.get('links', []).size() <= 8
+                    && (!('journalSid' in request.resource.data)
+                        || (request.resource.data.journalSid is string
+                            && request.resource.data.journalSid.matches('^journal_[A-Za-z0-9_-]{3,80}$')
+                            && get(/databases/$(database)/documents/publicShares/$(request.resource.data.journalSid)).data.uid == request.auth.uid));
+      allow delete: if (isAuthed() && request.auth.uid == uid) || isAdmin();
+    }
+
     // ETW SPACES: live group rooms hosted by mentors, open to EVERY active
     // subscriber (Essential + Pro) — unlike 1-on-1 mentorship, which is Pro.
     function canUseSpaces() {
