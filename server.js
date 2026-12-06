@@ -332,6 +332,7 @@ app.use(cors({
 app.use('/api/ai/groq', express.json({ limit: '8mb' })); // AI vision payloads (base64 images) exceed 1mb
 app.use('/api/ai/transcribe', express.json({ limit: '25mb' })); // base64 voice audio
 app.use('/api/backtest/backup', express.json({ limit: '24mb' })); // Ultra backtesting cloud backup
+app.use('/api/propmail/inbound', express.json({ limit: '15mb' })); // forwarded emails with HTML bodies
 app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true, limit: '1mb' })); // Gumroad pings are form-encoded
 
@@ -457,6 +458,8 @@ const APPCHECK_EXEMPT = [
   /^\/api\/admin\//,
   // Unsubscribe links are opened from an email, and mail apps post to them for one-click unsubscribe.
   /^\/api\/email\/unsubscribe/,
+  // Brevo's inbound-email webhook (Prop Firm Sync by email), authenticated by PROPMAIL_SECRET in its URL.
+  /^\/api\/propmail\/inbound\//,
 ];
 app.use(function (req, res, next) {
   if (!req.path.startsWith('/api/')) return next();
@@ -1367,6 +1370,9 @@ require('./src/mcp').mount(app, {
   planOf: async (uid) => { const p = await mcpPlanOf(uid); return p === 'essential' ? null : p; },
   accountLimit: async (uid) => { const p = await mcpPlanOf(uid); return (PLAN_LIMITS[p] || PLAN_LIMITS.essential).accounts; },
 });
+
+// ── Prop Firm Sync by email: forwarded prop firm emails → accounts, passes, fails, payouts (src/propMail.js) ──
+require('./src/propMail').mount(app, { db, admin, requireAuth, access, express, limiter: rl(60 * 1000, 60, 'Too many requests, please wait a moment.') });
 
 // ── Verified Track Record: server-side proof of performance (src/trackrecord.js) ──
 require('./src/trackrecord').mount(app, { db, requireAuth, getUser: (uid) => admin.auth().getUser(uid) });
