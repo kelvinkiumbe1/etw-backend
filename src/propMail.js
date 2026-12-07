@@ -134,6 +134,42 @@ function authPassed(hdr, senderDomain) {
   return false;
 }
 
+// ── PDF invoices attached to the email ──────────────────────────────
+// Brevo hands us a DownloadToken per attachment; the file is fetched with our
+// API key and its text read with pdf-parse. If pdf-parse isn't installed the
+// email is still read from its body, so a missing package never breaks sync.
+let _pdf; function pdfLib() {
+  if (_pdf === undefined) {
+    try {
+      const { PDFParse } = require('pdf-parse');   // pdf-parse v2
+      _pdf = async (buf) => { const p = new PDFParse({ data: buf }); try { return await p.getText({ first: 4 }); } finally { try { await p.destroy(); } catch (e) {} } };
+    } catch (e) { _pdf = null; console.warn('[propmail] pdf-parse not installed — PDF invoices are not read (' + e.message + ')'); }
+  }
+  return _pdf;
+}
+const isPdf = (a) => /pdf/i.test(String(a.ContentType || '')) || /\.pdf$/i.test(String(a.Name || ''));
+async function pdfTexts(it) {
+  const key = process.env.BREVO_API_KEY || '';
+  const lib = pdfLib();
+  const list = (Array.isArray(it.Attachments) ? it.Attachments : []).filter((a) => a && a.DownloadToken && isPdf(a) && !(+a.ContentLength > 8 * 1024 * 1024)).slice(0, 3);
+  if (!key || !lib || !list.length) return '';
+  const out = [];
+  for (const a of list) {
+    try {
+      const ctl = new AbortController(); const to = setTimeout(() => ctl.abort(), 20000);
+      const r = await fetch('https://api.brevo.com/v3/inbound/attachments/' + encodeURIComponent(a.DownloadToken), { headers: { 'api-key': key, accept: 'application/pdf' }, signal: ctl.signal });
+      clearTimeout(to);
+      if (!r.ok) { console.warn('[propmail] attachment download failed', r.status, a.Name || ''); continue; }
+      const buf = Buffer.from(await r.arrayBuffer());
+      if (buf.length > 8 * 1024 * 1024) continue;
+      const d = await lib(buf);
+      const txt = String((d && d.text) || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+      if (txt) out.push('[Attached PDF: ' + String(a.Name || 'invoice.pdf').slice(0, 80) + ']\n' + txt.slice(0, 12000));
+    } catch (e) { console.warn('[propmail] could not read PDF', a.Name || '', e.message); }
+  }
+  return out.join('\n\n');
+}
+
 const CUR = { '$': 'USD', 'US$': 'USD', '€': 'EUR', '£': 'GBP' };
 // Every money amount in the text, with where it sits.
 function amountsIn(text) {
@@ -557,17 +593,21 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
       let userEmail = '';
       try { userEmail = String((await admin.auth().getUser(uid)).email || '').toLowerCase(); } catch (e) {}
       const allowed = new Set([userEmail].concat(info.forwarders || []).filter(Boolean));
-      const trusted = (fwd && allowed.has(fwd)) || authPassed(hdr, orig.split('@').pop()) || (!fwd && from === userEmail);
+      const trusted = (fwd && allowed.has(fwd)) || authPassed(hdr, orig.split('@').pop()) || (!fwd && allowed.has(from));
 
       const base = { at: Date.now(), when, from: orig, subject, trusted, forwardedBy: fwd || null };
-      if (!firmDom && !payer && !firmByText(subject + '\n' + body.slice(0, 2000))) {
+      // The invoice is often a PDF attachment, with little in the email body itself.
+      const pdf = await pdfTexts(it);
+      if (!firmDom && !payer && !firmByText(subject + '\n' + body.slice(0, 2000) + '\n' + pdf.slice(0, 3000))) {
         await lref.set(Object.assign(base, { status: 'ignored', note: 'Not from a prop firm we know.' }));
+        console.log('[propmail]', uid, 'ignored (unknown sender)', orig, '|', subject.slice(0, 80));
         continue;
       }
-      const r = await readEmail({ from: orig, subject, body, date: new Date(when).toUTCString() });
+      const r = await readEmail({ from: orig, subject, body: pdf ? body + '\n\n' + pdf : body, date: new Date(when).toUTCString() });
+      if (pdf) r.fromPdf = true;
       if (payer && !r.firm) r.kind = 'other';
-      const read = { kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
-      if (r.kind === 'other') { await lref.set(Object.assign(base, { status: 'ignored', read, note: 'Nothing to record (newsletter, offer or reminder).' })); continue; }
+      const read = { pdf: !!r.fromPdf, kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
+      if (r.kind === 'other') { await lref.set(Object.assign(base, { status: 'ignored', read, note: 'Nothing to record (newsletter, offer or reminder).' })); console.log('[propmail]', uid, 'ignored (other)', orig, '|', subject.slice(0, 80)); continue; }
 
       let a;
       try { a = await access.accessFor(uid, null); } catch (e) { a = { active: true }; }
@@ -575,6 +615,7 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
 
       if (!trusted || (r.confidence || 0) < 0.7 || (!firmDom && !payer && r.by === 'ai')) {
         await lref.set(Object.assign(base, { status: 'review', read, note: !trusted ? 'Forwarded from an address we don’t recognise.' : 'Check the details before recording.' }));
+        console.log('[propmail]', uid, 'review', read.kind, read.firm, trusted ? 'low confidence' : 'untrusted forwarder ' + (fwd || from));
         continue;
       }
       const out = await record(db, uid, read, when, id);
