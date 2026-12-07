@@ -201,12 +201,12 @@ function sizeIn(text, price) {
   const NUM = '(\\d{1,3}(?:[,\\s]\\d{3})+|\\d{4,7}|\\d+(?:\\.\\d+)?\\s?[kK])';
   const tries = [
     new RegExp('(?:account\\s*size|account\\s*balance|initial\\s*(?:balance|capital)|starting\\s*balance|challenge\\s*size|funding\\s*(?:amount|size)|capital|balance|size)\\s*[:\\-–]?\\s*(?:US\\$|\\$|€|£|USD\\s?)?\\s?' + NUM + '\\b', 'i'),
-    new RegExp('(?:US\\$|\\$|€|£)?\\s?(\\d{1,3}(?:[,\\s]?\\d{3})*\\s?[kK])\\b\\s*(?:-|–|·)?\\s*(?:' + SIZE_WORDS + ')', 'i'),
-    new RegExp('(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7})\\s*(?:usd\\s*)?(?:' + SIZE_WORDS + ')', 'i'),
-    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£]{0,30}?(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+\\s?[kK])\\b', 'i'),
-    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£\\d]{0,30}?\\(?\\s*(\\d{1,3}\\s?[kK])\\b', 'i'),
+    new RegExp('(?:US\\$|\\$|€|£)?\\s?(\\d{1,3}(?:[,\\s]?\\d{3})*\\s?[kK])\\b\\s*(?:-|–|·)?\\s*\\b(?:' + SIZE_WORDS + ')\\b', 'i'),
+    new RegExp('(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7})\\s*(?:usd\\s*)?\\b(?:' + SIZE_WORDS + ')\\b', 'i'),
+    new RegExp('\\b(?:' + SIZE_WORDS + ')\\b[^\\n$€£]{0,30}?(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+\\s?[kK])\\b', 'i'),
+    new RegExp('\\b(?:' + SIZE_WORDS + ')\\b[^\\n$€£\\d]{0,30}?\\(?\\s*(\\d{1,3}\\s?[kK])\\b', 'i'),
     // FundedNext invoices: "Plan - Stellar Instant 2000 USD $59.99"
-    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£\\d]{0,30}?\\b(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+(?:\\.\\d+)?\\s?[kK])\\s*(?:USD|EUR|GBP|USDT)\\b', 'i'),
+    new RegExp('\\b(?:' + SIZE_WORDS + ')\\b[^\\n$€£\\d]{0,30}?\\b(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+(?:\\.\\d+)?\\s?[kK])\\s*(?:USD|EUR|GBP|USDT)\\b', 'i'),
   ];
   for (const re of tries) {
     const m = re.exec(t);
@@ -222,6 +222,14 @@ function sizeIn(text, price) {
 }
 // The product bought, as the firm names it ("Stellar Instant", "Hyper Growth"…).
 const PLAN_RE = /\b(stellar\s+(?:1[- ]?step|2[- ]?step|lite|instant)|stellar|hyper\s+growth|high\s+stakes|bootcamp|express(?:\s+(?:consistency|non[- ]consistency))?|instant\s+funding|2[- ]?step\s+pro|1[- ]?step|2[- ]?step|3[- ]?step|swing|aggressive|zero)\b/i;
+// "Plan: OMO" / "Account plan: Elite" on an order — the firm's own name for the product.
+function labelledPlan(text, firm) {
+  const m = /(?:^|[\n>·|]|\s)(?:plan|plan type|program|challenge type)\s*:\s*([A-Za-z0-9][^\n:$€£|]{0,40})/i.exec(String(text));
+  if (!m) return null;
+  let v = m[1].replace(/\s+(?:platform|account|quantity|qty|price|size|subtotal|total|discount|metatrader|mt[45])\b.*$/i, '').trim();
+  if (!v || v.length > 30 || /^\d+$/.test(v) || (firm && v.toLowerCase() === String(firm).toLowerCase())) return null;
+  return v;
+}
 function planIn(text) {
   const m = PLAN_RE.exec(String(text));
   return m ? m[1].replace(/\s+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).replace(/(\d) ?- ?Step/i, '$1-Step') : null;
@@ -256,10 +264,10 @@ function programIn(text) {
 
 const KIND_RE = {
   failed: /\b(breach(?:ed)?|violat(?:ed|ion)|hard (?:rule|limit)|(?:has|have) (?:failed|not passed)|unfortunately[^.\n]{0,80}(?:fail|breach|violat|terminat|did not pass)|account (?:has been |was )?(?:closed|terminated|disabled)|you did not pass|challenge (?:failed|ended)|max(?:imum)? (?:daily )?(?:loss|drawdown) (?:limit )?(?:was |has been )?(?:hit|reached|exceeded))\b/i,
-  payout: /\b(payout|pay-?out|withdrawal (?:has been |was )?(?:approved|processed|sent|completed|paid)|profit split|reward (?:has been |was )?(?:approved|processed|sent|paid)|you(?:'|’)ve (?:been )?paid|you have received (?:a )?(?:payment|transfer)|payment (?:has been |was )?(?:sent|processed) to you|funds (?:have been |were )?sent)\b/i,
+  payout: /\b(payout|pay-?out|withdrawal (?:has been |was )?(?:approved|processed|sent|completed|paid)|profit[- ]split (?:payment|payout|reward|request (?:has been |was )?(?:approved|processed|paid))|reward (?:has been |was )?(?:approved|processed|sent|paid)|you(?:'|’)ve (?:been )?paid|you(?:'|’)?ve received (?:a )?(?:payment|transfer|funds)|you have received (?:a )?(?:payment|transfer|funds)|sent you (?:a )?(?:payment|US\$|\$|€|£)|payment (?:has been |was )?(?:sent|processed) to you|funds (?:have been |were )?sent)\b/i,
   passed: /\b(congratulations?|congrats|you(?:'|’)ve passed|you have passed|passed (?:the |your )?(?:challenge|evaluation|phase|step|verification)|successfully (?:completed|passed)|objectives? (?:met|reached|achieved)|ready for (?:phase|step|stage) ?2|moved? to (?:phase|step|stage) ?2|you(?:'|’)re (?:now )?funded|now (?:a )?funded|funded account (?:is )?(?:ready|approved))\b/i,
   credentials: /\b(login (?:details|credentials)|account credentials|your\b[^.\n]{0,50}\baccount (?:is ready|is live|details|has been (?:created|activated))|server\s*:|password\s*:|investor password)/i,
-  purchase: /\b(order (?:confirm\w*|#|number|no\.?|received|complete\w*|summary)|thank you for (?:your )?(?:purchase|order|payment)|receipt|invoice|payment (?:received|successful|confirmed|complete)|amount paid|order total|you(?:'|’)ve purchased|purchase (?:confirm\w*|complete\w*))\b/i,
+  purchase: /\b(order (?:confirm\w*|#|number|no\.?|received|complete\w*|summary)|your (?:new )?order|order from|new order|thank you for (?:your )?(?:purchase|order|payment)|receipt|invoice|payment (?:received|successful|confirmed|complete)|amount paid|order total|you(?:'|’)ve purchased|purchase (?:confirm\w*|complete\w*))\b/i,
 };
 // A brand-new account ("Welcome to your Stellar Instant account", "your challenge
 // account is ready") often opens with "Congratulations!" — that is a purchase or
@@ -288,6 +296,11 @@ function ruleRead(subject, body, pdfText) {
   // Subject first: it says what the email is about; the body has footers that mention everything.
   for (const k of ['failed', 'payout', 'passed', 'purchase', 'credentials']) if (KIND_RE[k].test(s)) { kind = k; break; }
   if (kind === 'other') for (const k of ['failed', 'payout', 'passed', 'purchase', 'credentials']) if (KIND_RE[k].test(b.slice(0, 3000))) { kind = k; break; }
+  // An order summary (subtotal, discount, total) is a purchase, whatever add-ons it lists.
+  const orderLike = /\b(order summary|order #|order number|subtotal)\b/i.test(b.slice(0, 6000)) && /\btotal\b/i.test(b.slice(0, 6000));
+  // "Congratulations on your purchase!" is a purchase, not a pass.
+  if (kind === 'passed' && !PASS_RE.test(s + '\n' + b.slice(0, 3000)) && (orderLike || KIND_RE.purchase.test(s) || RECEIPT_RE.test(b.slice(0, 4000)))) kind = 'purchase';
+  if (orderLike && !KIND_RE.payout.test(s) && !KIND_RE.failed.test(s) && !PASS_RE.test(s) && ['payout', 'passed', 'other', 'credentials'].includes(kind)) kind = 'purchase';
   const instant = /\binstant\b/i.test(s + '\n' + b.slice(0, 1500));
   // "Congratulations" alone is not a pass: a new account, or any instant account (it has no evaluation to pass), is not one.
   if (kind === 'passed' && !PASS_RE.test(s + '\n' + b.slice(0, 3000)) && (NEW_ACCOUNT_RE.test(s + '\n' + b.slice(0, 3000)) || instant)) kind = 'credentials';
@@ -319,7 +332,7 @@ function ruleRead(subject, body, pdfText) {
   }
   let sz = size;
   if (sz && amount && sz === amount) sz = sizeIn(all, amount);
-  const plan = planIn(s + '\n' + pdf + '\n' + b);
+  const plan = planIn(s + '\n' + pdf + '\n' + b) || labelledPlan(pdf + '\n' + b);
   const program = programIn(all) || (plan && /instant/i.test(plan) ? 'Instant funding' : plan && /1-step/i.test(plan) ? '1-Step' : plan && /3-step/i.test(plan) ? '3-Step' : plan && /2-step|lite/i.test(plan) ? '2-Step' : null);
   return { kind, amount, currency, size: sz, plan, login: loginIn(all), phase: phaseIn(all), program, reset: /\breset\b/i.test(s + '\n' + b.slice(0, 2000) + '\n' + pdf.slice(0, 2000)) };
 }
@@ -575,6 +588,25 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
   app.post('/api/propmail/rotate', limiter, requireAuth, async (req, res) => {
     try { const { token, info } = await tokenFor(req.uid, true); res.json(publicState(token, info, [], [])); }
     catch (e) { console.error('propmail/rotate:', e.message); res.status(500).json({ error: 'Could not create a new address.' }); }
+  });
+
+  // Remove emails from the "Last emails received" list. Only the list entry
+  // goes — accounts it recorded stay (delete those from the account itself).
+  app.post('/api/propmail/log/delete', limiter, requireAuth, async (req, res) => {
+    const b = req.body || {};
+    try {
+      if (b.all === true) {
+        const s = await logCol(req.uid).orderBy('at', 'desc').limit(300).get();
+        const batch = db.batch(); let n = 0;
+        s.docs.forEach((d) => { if (d.data().status !== 'review') { batch.delete(d.ref); n++; } });
+        if (n) await batch.commit();
+        return res.json({ ok: true, removed: n });
+      }
+      const id = String(b.id || '');
+      if (!/^[a-f0-9]{24,64}$/.test(id)) return res.status(400).json({ error: 'Unknown email.' });
+      await logCol(req.uid).doc(id).delete();
+      res.json({ ok: true, removed: 1 });
+    } catch (e) { console.error('propmail/log/delete:', e.message); res.status(500).json({ error: 'Could not remove that. Please try again.' }); }
   });
 
   // Settle an email from the review list: record it on a chosen account, add it
