@@ -186,22 +186,45 @@ function amountsIn(text) {
   return out;
 }
 // Account size: "100K", "$100,000 account", "100k Challenge", "Account size: 50,000".
-function sizeIn(text) {
+// Account size (the capital): "Account size: $6,000", "Stellar Instant 6K",
+// "6K Stellar Instant", "Stellar Instant - $6,000", "Capital: 6,000 USD".
+// Falls back to the one size-like figure in the email (a round 1,000+ amount or
+// a "6K"), as long as there is exactly one and it isn't the price paid.
+const SIZE_WORDS = 'challenge|account|evaluation|eval|funded|instant|stellar|lite|express|2[- ]?step|1[- ]?step|3[- ]?step|swing|normal|aggressive|phase|program|plan|model|hyper growth|high stakes|bootcamp|zero|pro';
+function toSize(raw) {
+  const s = String(raw).replace(/[,\s]/g, '');
+  const v = /k$/i.test(s) ? parseFloat(s) * 1000 : parseFloat(s);
+  return v >= 1000 && v <= 2000000 ? v : null;
+}
+function sizeIn(text, price) {
   const t = String(text);
+  const NUM = '(\\d{1,3}(?:[,\\s]\\d{3})+|\\d{4,7}|\\d+(?:\\.\\d+)?\\s?[kK])';
   const tries = [
-    /(?:account\s*size|balance|capital|account\s*balance|challenge\s*size|initial\s*balance|starting\s*balance)\s*[:\-–]?\s*(?:US\$|\$|€|£|USD\s?)?\s?(\d{1,3}(?:[,\s]\d{3})+|\d+(?:\.\d+)?\s?[kK])\b/i,
-    /(?:US\$|\$|€|£)?\s?(\d{1,3}(?:[,\s]?\d{3})*\s?[kK])\s*(?:challenge|account|evaluation|eval|funded|instant|2[- ]?step|1[- ]?step|3[- ]?step|stellar|swing|normal|aggressive|phase)/i,
-    /(?:US\$|\$|€|£)\s?(\d{1,3}(?:,\d{3})+)\s*(?:challenge|account|evaluation|eval|funded|instant)/i,
-    /(?:challenge|account|evaluation|program)[^\n.$€£]{0,30}?(?:US\$|\$|€|£)\s?(\d{1,3}(?:,\d{3})+|\d+\s?[kK])\b/i,
+    new RegExp('(?:account\\s*size|account\\s*balance|initial\\s*(?:balance|capital)|starting\\s*balance|challenge\\s*size|funding\\s*(?:amount|size)|capital|balance|size)\\s*[:\\-–]?\\s*(?:US\\$|\\$|€|£|USD\\s?)?\\s?' + NUM + '\\b', 'i'),
+    new RegExp('(?:US\\$|\\$|€|£)?\\s?(\\d{1,3}(?:[,\\s]?\\d{3})*\\s?[kK])\\b\\s*(?:-|–|·)?\\s*(?:' + SIZE_WORDS + ')', 'i'),
+    new RegExp('(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7})\\s*(?:usd\\s*)?(?:' + SIZE_WORDS + ')', 'i'),
+    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£]{0,30}?(?:US\\$|\\$|€|£)\\s?(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+\\s?[kK])\\b', 'i'),
+    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£\\d]{0,30}?\\(?\\s*(\\d{1,3}\\s?[kK])\\b', 'i'),
+    // FundedNext invoices: "Plan - Stellar Instant 2000 USD $59.99"
+    new RegExp('(?:' + SIZE_WORDS + ')[^\\n$€£\\d]{0,30}?\\b(\\d{1,3}(?:,\\d{3})+|\\d{4,7}|\\d+(?:\\.\\d+)?\\s?[kK])\\s*(?:USD|EUR|GBP|USDT)\\b', 'i'),
   ];
   for (const re of tries) {
     const m = re.exec(t);
-    if (!m) continue;
-    let s = String(m[1]).replace(/[,\s]/g, '');
-    let v = /k$/i.test(s) ? parseFloat(s) * 1000 : parseFloat(s);
-    if (v >= 1000 && v <= 2000000) return v;
+    const v = m && toSize(m[1]);
+    if (v && v !== price) return v;
   }
-  return null;
+  // Fallback: exactly one distinct size-like figure.
+  const cands = new Set();
+  const kre = /(?:^|[^\w.])\$?\s?(\d{1,3}(?:\.\d)?)\s?[kK]\b/g; let m;
+  while ((m = kre.exec(t))) { const v = toSize(m[1] + 'k'); if (v) cands.add(v); }
+  amountsIn(t).forEach((a) => { if (a.v >= 1000 && a.v % 500 === 0 && a.v !== price) cands.add(a.v); });
+  return cands.size === 1 ? [...cands][0] : null;
+}
+// The product bought, as the firm names it ("Stellar Instant", "Hyper Growth"…).
+const PLAN_RE = /\b(stellar\s+(?:1[- ]?step|2[- ]?step|lite|instant)|stellar|hyper\s+growth|high\s+stakes|bootcamp|express(?:\s+(?:consistency|non[- ]consistency))?|instant\s+funding|2[- ]?step\s+pro|1[- ]?step|2[- ]?step|3[- ]?step|swing|aggressive|zero)\b/i;
+function planIn(text) {
+  const m = PLAN_RE.exec(String(text));
+  return m ? m[1].replace(/\s+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()).replace(/(\d) ?- ?Step/i, '$1-Step') : null;
 }
 function loginIn(text) {
   const m = /(?:mt[45]\s*)?(?:login|account(?:\s*(?:number|no\.?|id|#|login))?|trading\s*account|user\s*id)\s*[:#]?\s*(\d{5,12})\b(?!\s*(?:usd|eur|gbp|k\b|\$))/i.exec(text);
@@ -294,7 +317,11 @@ function ruleRead(subject, body, pdfText) {
       || amounts.filter((x) => x.v !== size && x.v > 0).sort((x, y) => y.v - x.v)[0];
     if (a) { amount = a.v; currency = a.cur; }
   }
-  return { kind, amount, currency, size, login: loginIn(all), phase: phaseIn(all), program: programIn(all), reset: /\breset\b/i.test(s + '\n' + b.slice(0, 2000) + '\n' + pdf.slice(0, 2000)) };
+  let sz = size;
+  if (sz && amount && sz === amount) sz = sizeIn(all, amount);
+  const plan = planIn(s + '\n' + pdf + '\n' + b);
+  const program = programIn(all) || (plan && /instant/i.test(plan) ? 'Instant funding' : plan && /1-step/i.test(plan) ? '1-Step' : plan && /3-step/i.test(plan) ? '3-Step' : plan && /2-step|lite/i.test(plan) ? '2-Step' : null);
+  return { kind, amount, currency, size: sz, plan, login: loginIn(all), phase: phaseIn(all), program, reset: /\breset\b/i.test(s + '\n' + b.slice(0, 2000) + '\n' + pdf.slice(0, 2000)) };
 }
 
 // ETW AI reads what the rules couldn't settle. Its numbers only count when they
@@ -354,6 +381,7 @@ async function readEmail({ from, subject, body, date, pdf }) {
         amount: out.amount || (appearsIn(all, +ai.amount) ? +ai.amount : null),
         currency: out.currency || (/^(USD|EUR|GBP)$/.test(ai.currency) ? ai.currency : 'USD'),
         size: out.size || (appearsIn(all, +ai.accountSize) && +ai.accountSize >= 1000 ? +ai.accountSize : null),
+        plan: out.plan || null,
         login: out.login || (ai.login && new RegExp('\\b' + String(ai.login).replace(/\D/g, '') + '\\b').test(all) ? String(ai.login).replace(/\D/g, '') : null),
         phase: out.phase || ai.phase || null,
         program: out.program || ai.program || null,
@@ -398,7 +426,7 @@ function newAccount(uid, r, when, extra) {
   return Object.assign({
     firm: r.firm, size: r.size || 0, currency: r.currency || 'USD', cost: r.kind === 'purchase' ? (r.amount || 0) : 0,
     phase: r.phase || (program === 'Instant funding' ? 'Instant funding' : 'Phase 1'),
-    purchaseDate: ymd(when), startDate: ymd(when), brokerLogin: r.login || '',
+    purchaseDate: ymd(when), startDate: ymd(when), brokerLogin: r.login || '', plan: r.plan || '',
     accountId: '', payouts: [], resets: [], extras: [], source: 'email', uid,
     createdAt: Date.now(), updatedAt: Date.now(),
   }, TEMPLATES[program] || TEMPLATES['2-Step'], extra || {}, { status: /^Phase/.test((extra && extra.phase) || r.phase || 'Phase 1') ? 'active' : 'funded' });
@@ -413,12 +441,24 @@ async function record(db, uid, r, when, ref) {
   const day = ymd(when);
 
   if (r.kind === 'purchase') {
-    if (!(r.amount > 0) || !r.size) return { status: 'review', note: 'Couldn’t read the ' + (r.amount > 0 ? 'account size' : 'price') + ' from this email.' };
+    if (!(r.amount > 0) || (!r.size && !(r.login && list.some((a) => String(a.brokerLogin || '').replace(/\D/g, '') === r.login)))) return { status: 'review', note: 'Couldn’t read the ' + (r.amount > 0 ? 'account size' : 'price') + ' from this email.' };
     // A reset of an account we already track (same login), or the same order seen twice.
     if (r.login) {
       const same = pickAccount(list, r);
-      // The same account's purchase email again (forwarded twice): nothing new.
-      if (same && same.brokerLogin && !r.reset) return { status: 'duplicate', propId: same.id };
+      // The same account again: fill in what we didn't know (price, size, plan)
+      // — otherwise it's just the same email forwarded twice.
+      if (same && same.brokerLogin && !r.reset) {
+        const fix = {};
+        if (!(+same.cost > 0) && r.amount > 0) fix.cost = r.amount;
+        if (!(+same.size > 0) && r.size) fix.size = r.size;
+        if (!same.plan && r.plan) fix.plan = r.plan;
+        if (r.phase === 'Instant funding' && same.phase !== 'Instant funding') Object.assign(fix, { phase: 'Instant funding', program: 'Instant funding' });
+        if (r.phase === 'Instant funding' && statusOf(same) === 'active') fix.status = 'funded';   // an instant account is funded from day one
+        if (same.parentId && r.phase === 'Instant funding') fix.parentId = admin_delete();
+        if (!Object.keys(fix).length) return { status: 'duplicate', propId: same.id };
+        await put(same.id, fix);
+        return { status: 'recorded', propId: same.id, note: 'Updated' };
+      }
       if (same && same.brokerLogin) {
         const resets = (same.resets || []).concat([{ date: day, amount: r.amount, ref }]);
         if ((same.resets || []).some((x) => x.ref === ref)) return { status: 'duplicate', propId: same.id };
@@ -433,17 +473,21 @@ async function record(db, uid, r, when, ref) {
     return { status: 'recorded', propId: id };
   }
 
+  // An Instant account's welcome email that carries its price is the purchase itself.
+  const instant = r.phase === 'Instant funding' || r.program === 'Instant funding';
+  if (r.kind === 'credentials' && instant && r.amount > 0 && (r.size || (r.login && list.some((a) => String(a.brokerLogin || '').replace(/\D/g, '') === r.login)))) return record(db, uid, Object.assign({}, r, { kind: 'purchase' }), when, ref);
+
   if (r.kind === 'credentials') {
     if (!r.size && !r.login) return { status: 'ignored', note: 'No account details in this email.' };
     // Login details for an account bought in the last month that has no login yet.
     const fresh = list.filter((a) => sameFirm(a, r.firm) && !a.brokerLogin && (!r.size || Math.abs((+a.size || 0) - r.size) < 1)
       && (Date.parse(a.purchaseDate || '') || a.createdAt || 0) > when - 31 * DAY && statusOf(a) === 'active'
       && (!r.phase || (a.phase || 'Phase 1') === r.phase));
-    if (fresh.length === 1) { await put(fresh[0].id, { brokerLogin: r.login || '', size: fresh[0].size || r.size || 0 }); return { status: 'recorded', propId: fresh[0].id, note: 'Login details' }; }
+    if (fresh.length === 1) { await put(fresh[0].id, { brokerLogin: r.login || '', size: fresh[0].size || r.size || 0, plan: fresh[0].plan || r.plan || '' }); return { status: 'recorded', propId: fresh[0].id, note: 'Login details' }; }
     if (r.login && list.some((a) => String(a.brokerLogin || '').replace(/\D/g, '') === r.login)) return { status: 'duplicate' };
     // The next phase of an account that passed: a new account at no cost.
     const passed = list.filter((a) => sameFirm(a, r.firm) && statusOf(a) === 'passed' && (!r.size || Math.abs((+a.size || 0) - r.size) < 1) && !list.some((b) => b.parentId === a.id));
-    if (passed.length === 1 && (r.phase || '') !== 'Phase 1') {
+    if (passed.length === 1 && (r.phase || '') !== 'Phase 1' && !instant) {
       const p = passed[0], next = r.phase || (p.phase === 'Phase 1' && p.program !== '1-Step' ? 'Phase 2' : 'Funded');
       const id = rid();
       await col.doc(id).set(newAccount(uid, Object.assign({}, r, { kind: 'credentials', size: p.size, phase: next, program: p.program }), when,
@@ -473,8 +517,12 @@ async function record(db, uid, r, when, ref) {
   return { status: 'ignored' };
 }
 
+let _fieldDelete = () => null;
+function admin_delete() { return _fieldDelete(); }
+
 // ── mount ──────────────────────────────────────────────────────────
 function mount(app, { db, admin, requireAuth, access, limiter, express }) {
+  _fieldDelete = () => admin.firestore.FieldValue.delete();
   const tokRef = (t) => db.collection(TOKENS).doc(t);
   const logCol = (uid) => db.collection('users').doc(uid).collection(LOG);
   const userRef = (uid) => db.collection('users').doc(uid);
@@ -515,8 +563,12 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
       const { token, info } = await tokenFor(req.uid, false);
       const s = await logCol(req.uid).orderBy('at', 'desc').limit(60).get();
       const rows = s.docs.map((d) => Object.assign({ id: d.id }, d.data()));
+      // The trader's prop accounts as the server sees them, so the dashboard
+      // still shows them if the browser's own Firestore read fails.
+      const acc = await userRef(req.uid).collection('propFirms').limit(300).get().catch(() => null);
       res.set('Cache-Control', 'no-store');
-      res.json(publicState(token, info, rows.filter((x) => x.status === 'review'), rows.filter((x) => x.status !== 'review').slice(0, 20)));
+      res.json(Object.assign(publicState(token, info, rows.filter((x) => x.status === 'review'), rows.filter((x) => x.status !== 'review').slice(0, 20)),
+        { accounts: acc ? acc.docs.map((d) => Object.assign({ id: d.id }, d.data())) : null }));
     } catch (e) { console.error('propmail/me:', e.message); res.status(500).json({ error: 'Could not load email sync.' }); }
   });
 
@@ -642,7 +694,7 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
       const r = await readEmail({ from: orig, subject, body, pdf, date: new Date(when).toUTCString() });
       if (pdf) r.fromPdf = true;
       if (payer && !r.firm) r.kind = 'other';
-      const read = { pdf: !!r.fromPdf, reset: !!r.reset, kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
+      const read = { pdf: !!r.fromPdf, reset: !!r.reset, plan: r.plan || null, kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
       if (r.kind === 'other') { await lref.set(Object.assign(base, { status: 'ignored', read, note: 'Nothing to record (newsletter, offer or reminder).' })); console.log('[propmail]', uid, 'ignored (other)', orig, '|', subject.slice(0, 80)); continue; }
 
       let a;
