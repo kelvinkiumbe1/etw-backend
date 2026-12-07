@@ -238,13 +238,40 @@ const KIND_RE = {
   credentials: /\b(login (?:details|credentials)|account credentials|your\b[^.\n]{0,50}\baccount (?:is ready|is live|details|has been (?:created|activated))|server\s*:|password\s*:|investor password)/i,
   purchase: /\b(order (?:confirm\w*|#|number|no\.?|received|complete\w*|summary)|thank you for (?:your )?(?:purchase|order|payment)|receipt|invoice|payment (?:received|successful|confirmed|complete)|amount paid|order total|you(?:'|’)ve purchased|purchase (?:confirm\w*|complete\w*))\b/i,
 };
-function ruleRead(subject, body) {
-  const s = String(subject || ''), b = String(body || '');
-  const all = s + '\n' + b;
+// A brand-new account ("Welcome to your Stellar Instant account", "your challenge
+// account is ready") often opens with "Congratulations!" — that is a purchase or
+// login details, not a passed evaluation.
+const NEW_ACCOUNT_RE = /\b(welcome to (?:your|the)\b[^.\n]{0,60}\baccount|your\b[^.\n]{0,50}\baccount (?:is ready|is live|has been (?:created|activated))|new (?:challenge|evaluation|instant|funded)?\s*account|account (?:details|credentials)|login (?:details|credentials))/i;
+const PASS_RE = /\b(you(?:'|’)ve passed|you have passed|passed (?:the |your )?(?:challenge|evaluation|phase|step|stage|verification)|successfully (?:completed|passed) (?:the |your )?(?:challenge|evaluation|phase|step|stage)|objectives? (?:met|reached|achieved)|(?:ready for|moved? to|advanced? to|progress(?:ed)? to) (?:phase|step|stage) ?(?:2|3|two|three)|you(?:'|’)re (?:now )?funded|now (?:a )?funded trader)\b/i;
+const RECEIPT_RE = /\b(invoice|receipt|order (?:total|summary|number|#)|total paid|amount paid|grand total|subtotal|payment (?:received|successful|method))\b/i;
+// The amount on the "total" line: the first amount right after the label.
+// "Total paid / Amount paid / Grand total / Order total" beat a plain "Total",
+// and the last plain "Total" wins (it comes after subtotals and discounts).
+function totalIn(text, amounts, size) {
+  const re = /\b(order total|total paid|amount paid|total charged|grand total|total(?! (?:profit|balance|drawdown|loss)))\b/gi;
+  let strong = null, plain = null, m;
+  while ((m = re.exec(text))) {
+    const end = m.index + m[0].length;
+    const a = amounts.filter((x) => x.i >= end && x.i <= end + 40 && x.v !== size && x.v >= 0).sort((x, y) => x.i - y.i)[0];
+    if (!a) continue;
+    if (/paid|grand|order|charged/i.test(m[1])) { if (!strong) strong = a; } else plain = a;
+  }
+  return strong || plain;
+}
+function ruleRead(subject, body, pdfText) {
+  const s = String(subject || ''), b = String(body || ''), pdf = String(pdfText || '');
+  const all = s + '\n' + b + (pdf ? '\n' + pdf : '');
   let kind = 'other';
   // Subject first: it says what the email is about; the body has footers that mention everything.
   for (const k of ['failed', 'payout', 'passed', 'purchase', 'credentials']) if (KIND_RE[k].test(s)) { kind = k; break; }
   if (kind === 'other') for (const k of ['failed', 'payout', 'passed', 'purchase', 'credentials']) if (KIND_RE[k].test(b.slice(0, 3000))) { kind = k; break; }
+  const instant = /\binstant\b/i.test(s + '\n' + b.slice(0, 1500));
+  // "Congratulations" alone is not a pass: a new account, or any instant account (it has no evaluation to pass), is not one.
+  if (kind === 'passed' && !PASS_RE.test(s + '\n' + b.slice(0, 3000)) && (NEW_ACCOUNT_RE.test(s + '\n' + b.slice(0, 3000)) || instant)) kind = 'credentials';
+  if (kind === 'passed' && instant && NEW_ACCOUNT_RE.test(s)) kind = 'credentials';
+  if (kind === 'other' && NEW_ACCOUNT_RE.test(s + '\n' + b.slice(0, 3000))) kind = 'credentials';
+  // A receipt attached to a new-account email: it is the purchase, with the price on the PDF.
+  if ((kind === 'credentials' || kind === 'other') && pdf && RECEIPT_RE.test(pdf) && amountsIn(pdf).length) kind = 'purchase';
   const amounts = amountsIn(all);
   const size = sizeIn(all);
   let amount = null, currency = (amounts[0] && amounts[0].cur) || 'USD';
@@ -253,15 +280,21 @@ function ruleRead(subject, body) {
     return amounts.filter((a) => a.i >= m.index - 10 && a.i <= m.index + 160 && a.v !== size).sort((x, y) => x.i - y.i)[0] || null;
   };
   if (kind === 'purchase') {
-    const a = near(/\b(order total|total paid|amount paid|total charged|grand total|total(?! (?:profit|balance)))\b/i)
-      || amounts.filter((x) => x.v !== size && x.v > 0 && x.v < 5000).sort((x, y) => y.v - x.v)[0];
+    // The receipt PDF is the most reliable place for the price paid.
+    const totalRe = /\b(order total|total paid|amount paid|total charged|grand total|total(?! (?:profit|balance)))\b/i;
+    let a = null;
+    if (pdf && RECEIPT_RE.test(pdf)) {
+      const pa = amountsIn(pdf);
+      a = totalIn(pdf, pa, size) || pa.filter((x) => x.v !== size && x.v > 0 && x.v < 5000).sort((x, y) => y.v - x.v)[0] || null;
+    }
+    a = a || totalIn(all, amounts, size) || amounts.filter((x) => x.v !== size && x.v > 0 && x.v < 5000).sort((x, y) => y.v - x.v)[0];
     if (a) { amount = a.v; currency = a.cur; }
   } else if (kind === 'payout') {
     const a = near(/\b(payout|amount|reward|profit split|you(?:'|’)ve been paid|you have received|transfer(?:red)?|sent)\b/i)
       || amounts.filter((x) => x.v !== size && x.v > 0).sort((x, y) => y.v - x.v)[0];
     if (a) { amount = a.v; currency = a.cur; }
   }
-  return { kind, amount, currency, size, login: loginIn(all), phase: phaseIn(all), program: programIn(all) };
+  return { kind, amount, currency, size, login: loginIn(all), phase: phaseIn(all), program: programIn(all), reset: /\breset\b/i.test(s + '\n' + b.slice(0, 2000) + '\n' + pdf.slice(0, 2000)) };
 }
 
 // ETW AI reads what the rules couldn't settle. Its numbers only count when they
@@ -299,8 +332,9 @@ function appearsIn(text, v) {
   return forms.some((f) => new RegExp('(^|[^\\d.])' + f.replace('.', '\\.') + '(?![\\d])', 'i').test(t));
 }
 
-async function readEmail({ from, subject, body, date }) {
-  const rule = ruleRead(subject, body);
+async function readEmail({ from, subject, body, date, pdf }) {
+  const rule = ruleRead(subject, body, pdf);
+  if (pdf) body = body + '\n\n' + pdf;
   const firmGuess = firmByDomain(from) || firmByText(subject + '\n' + body);
   let out = Object.assign({ firm: firmGuess ? firmGuess.name : null, confidence: 0.6, by: 'rules' }, rule);
   const settled = (o) => o.kind !== 'other' && o.firm && (
@@ -383,6 +417,8 @@ async function record(db, uid, r, when, ref) {
     // A reset of an account we already track (same login), or the same order seen twice.
     if (r.login) {
       const same = pickAccount(list, r);
+      // The same account's purchase email again (forwarded twice): nothing new.
+      if (same && same.brokerLogin && !r.reset) return { status: 'duplicate', propId: same.id };
       if (same && same.brokerLogin) {
         const resets = (same.resets || []).concat([{ date: day, amount: r.amount, ref }]);
         if ((same.resets || []).some((x) => x.ref === ref)) return { status: 'duplicate', propId: same.id };
@@ -603,10 +639,10 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
         console.log('[propmail]', uid, 'ignored (unknown sender)', orig, '|', subject.slice(0, 80));
         continue;
       }
-      const r = await readEmail({ from: orig, subject, body: pdf ? body + '\n\n' + pdf : body, date: new Date(when).toUTCString() });
+      const r = await readEmail({ from: orig, subject, body, pdf, date: new Date(when).toUTCString() });
       if (pdf) r.fromPdf = true;
       if (payer && !r.firm) r.kind = 'other';
-      const read = { pdf: !!r.fromPdf, kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
+      const read = { pdf: !!r.fromPdf, reset: !!r.reset, kind: r.kind, firm: r.firm || null, amount: r.amount || null, currency: r.currency || 'USD', size: r.size || null, login: r.login || null, phase: r.phase || null, program: r.program || null, by: r.by, confidence: r.confidence };
       if (r.kind === 'other') { await lref.set(Object.assign(base, { status: 'ignored', read, note: 'Nothing to record (newsletter, offer or reminder).' })); console.log('[propmail]', uid, 'ignored (other)', orig, '|', subject.slice(0, 80)); continue; }
 
       let a;
