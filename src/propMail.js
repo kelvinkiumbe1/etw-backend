@@ -96,6 +96,7 @@ function bodyOf(it) {
   // Many firms send HTML-only mail with a stub text part; take the fuller one.
   return (fromHtml.length > txt.length * 1.3 ? fromHtml : txt || fromHtml || String(it.ExtractedMarkdownMessage || '')).slice(0, 20000);
 }
+function htmlLinks(h) { return (String(h || '').match(/href="([^"]+)"/gi) || []).map((x) => x.slice(6, -1).replace(/&amp;/g, '&')).join(' '); }
 function headerText(it) {
   const h = it.Headers;
   if (!h) return '';
@@ -431,7 +432,7 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
     const d = DOMAIN();
     return {
       ok: true, configured: !!(d && SECRET()), address: d ? token + '@' + d : null, filter: gmailFilter(),
-      gmail: info.gmailCode && Date.now() - (info.gmailCodeAt || 0) < 3 * DAY ? { code: info.gmailCode, at: info.gmailCodeAt, from: info.gmailFrom || null, link: info.gmailLink || null } : null,
+      gmail: (info.gmailCode || info.gmailLink) && Date.now() - (info.gmailCodeAt || 0) < 3 * DAY ? { code: info.gmailCode || null, at: info.gmailCodeAt, from: info.gmailFrom || null, link: info.gmailLink || null } : null,
       forwarders: info.forwarders || [], lastAt: info.lastAt || null, count: info.count || 0, recorded: info.recorded || 0,
       review, recent,
     };
@@ -529,9 +530,12 @@ function mount(app, { db, admin, requireAuth, access, limiter, express }) {
 
       // Gmail's "confirm forwarding" email: show the code in the app.
       if (/forwarding-noreply@google\.com$/.test(from) || /gmail forwarding confirmation/i.test(subject)) {
-        const code = (/confirmation code\s*:\s*(\d{6,12})/i.exec(body) || [])[1] || (/\b(\d{9})\b/.exec(body) || [])[1] || null;
+        // Gmail puts the code in the subject — "(#123456789) Gmail Forwarding Confirmation…" —
+        // and older emails also had "Confirmation code: …" in the body.
+        const code = (/\(#\s*(\d{6,12})\)/.exec(subject) || [])[1] || (/confirmation code\s*:?\s*(\d{6,12})/i.exec(body) || [])[1]
+          || (/\b(\d{9})\b/.exec(subject + ' ' + body) || [])[1] || null;
         const who = ((/([^\s<>()]+@[^\s<>()]+)\s+has requested to automatically forward/i.exec(body) || [])[1] || '').toLowerCase();
-        const link = (/(https:\/\/mail(?:-settings)?\.google\.com\/mail\/[^\s<>")]+)/i.exec(body) || [])[1] || null;
+        const link = (/(https:\/\/mail(?:-settings)?\.google\.com\/[^\s<>")]+)/i.exec(body + ' ' + htmlLinks(it.RawHtmlBody)) || [])[1] || null;
         await tRef.set({ gmailCode: code, gmailCodeAt: Date.now(), gmailFrom: who || null, gmailLink: link,
           forwarders: who ? admin.firestore.FieldValue.arrayUnion(who) : (info.forwarders || []) }, { merge: true });
         console.log('[propmail] gmail confirmation for', uid);
