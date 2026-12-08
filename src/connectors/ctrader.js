@@ -8,6 +8,7 @@
 const crypto = require('crypto');
 const store = require('../store');
 const engine = require('./ctraderOpenApi');
+const tradeMgmt = require('../tradeMgmt');
 const cashflows = require('../cashflows');
 
 const STATUS_KEY = 'ctrader';
@@ -182,6 +183,8 @@ async function syncUser(uid, { backfill, journalAccountId } = {}) {
 
   const existing = await store.existingTickets(uid, 'ctrader_open_api', jid);
   const fresh = trades.filter((tr) => !existing.has(String(tr.ticket)));
+  // SL / TP moves seen on the open positions while they were open (see tradeMgmt).
+  if (fresh.length) { try { await tradeMgmt.attach(uid, 'ct', fresh); } catch (e) { console.warn('ctrader: trade management:', e.message); } }
   const written = fresh.length ? await store.writeTrades(fresh) : 0;
   let repaired = 0;
   try { repaired = await repairOpenTimes(uid, trades.filter((tr) => existing.has(String(tr.ticket)))); }
@@ -351,6 +354,12 @@ async function getPositions(uid) {
     const got = await engine.fetchOpenPositions({ clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, accessToken: t.accessToken });
     const failed = new Set(got.failedAccounts || []);
     list = got.slice();
+    // Record SL / TP / size changes on the positions read just now. When an
+    // account could not be read, its positions are not taken as closed.
+    try {
+      await tradeMgmt.record(uid, 'ct', { positions: got.map((p) => ({ pid: p.id, pair: p.pair, dir: p.dir, lots: p.lots, entry: p.entry, sl: p.sl, tp: p.tp })), orders: null },
+        { at: Date.now(), exact: false, complete: !failed.size });
+    } catch (e) { console.warn('ctrader: trade management record:', e.message); }
     if (failed.size && Date.now() - prev.at < POS_KEEP_MS) {
       const have = new Set(list.map((p) => String(p.id)));
       prev.list.forEach((p) => { if (!have.has(String(p.id)) && (!p.ctid || failed.has(String(p.ctid)))) list.push(keepOld(p)); });

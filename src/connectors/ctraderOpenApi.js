@@ -221,7 +221,20 @@ function levelsFromOrders(orders, deal, direction, entry) {
   }
   // A take-profit can only sit on the profit side of the entry.
   if (tp != null && fill && (long ? tp <= fill : tp >= fill)) tp = null;
-  return { sl, tp, closedBy, trailing: !!((opening && opening.trailingStopLoss) || (closing && closing.trailingStopLoss)), seen: true };
+  // At entry: the levels sent with the opening order (later moves amend the SL/TP order instead).
+  let openSl = null, openTp = null, entryType = '', pendingWaitSec = null;
+  if (opening) {
+    openSl = num(opening.stopLoss) || rel(opening, 'relativeStopLoss', long ? -1 : 1);
+    openTp = num(opening.takeProfit) || rel(opening, 'relativeTakeProfit', long ? 1 : -1);
+    if (openTp != null && fill && (long ? openTp <= fill : openTp >= fill)) openTp = null;
+    // ProtoOAOrderType: 1 MARKET, 2 LIMIT, 3 STOP, 5 MARKET_RANGE, 6 STOP_LIMIT
+    const ot = Number(opening.orderType);
+    entryType = ot === 1 || ot === 5 ? 'market' : ot === 2 ? 'limit' : ot === 3 ? 'stop' : ot === 6 ? 'stop_limit' : '';
+    const td = opening.tradeData || {}, made = Number(td.openTimestamp || 0), filled = Number(opening.utcLastUpdateTimestamp || 0);
+    if (entryType && entryType !== 'market' && made > 0 && filled >= made) pendingWaitSec = Math.round((filled - made) / 1000);
+  }
+  return { sl, tp, closedBy, trailing: !!((opening && opening.trailingStopLoss) || (closing && closing.trailingStopLoss)), seen: true,
+    openSl, openTp, entryType, pendingWaitSec };
 }
 function fmtPrice(n, ref) {
   if (n == null) return '';
@@ -253,7 +266,7 @@ function positionOpenMs(d, openTsByPos, ordersByPos, closeMs) {
 }
 
 // Map one closed cTrader deal into the shared Firestore "trades" schema.
-function mapDeal(d, { uid, accountId, symbolMap, lotSizeMap, accountLabel, openTsByPos, ordersByPos }) {
+function mapDeal(d, { uid, accountId, symbolMap, lotSizeMap, accountLabel, openTsByPos, ordersByPos, posStats }) {
   const close = d.closePositionDetail || {};
   const moneyDigits = close.moneyDigits != null ? close.moneyDigits : (d.moneyDigits != null ? d.moneyDigits : 2);
   const pnl = money((close.grossProfit || 0) + (close.swap || 0) + (close.commission || 0), moneyDigits);
@@ -298,6 +311,17 @@ function mapDeal(d, { uid, accountId, symbolMap, lotSizeMap, accountLabel, openT
     // Where SL/TP came from: 'broker_orders' = read from cTrader's order history.
     slTpSource: lv ? 'broker_orders' : 'exit_price',
     ...(lv && lv.trailing ? { trailingStop: true } : {}),
+    // How the position was entered and managed (from the order and deal history):
+    // levels at entry vs in force at the close, order type, fills, partial close.
+    ...(lv ? Object.assign({},
+      lv.openSl != null ? { openSl: fmtPrice(lv.openSl, entryStr) } : {},
+      lv.openTp != null ? { openTp: fmtPrice(lv.openTp, entryStr) } : {},
+      lv.sl != null ? { closeSl: fmtPrice(lv.sl, entryStr) } : {},
+      lv.tp != null ? { closeTp: fmtPrice(lv.tp, entryStr) } : {},
+      lv.entryType ? { entryType: lv.entryType } : {},
+      lv.pendingWaitSec != null ? { pendingWaitSec: lv.pendingWaitSec } : {},
+      { slStatus: lv.sl != null || lv.openSl != null ? 'PLACED' : 'NONE' }) : {}),
+    ...(posStats ? posFacts(d, posStats, lotSize) : {}),
     lot: String(r2(lot)),
     pnl: p,
     result,
@@ -322,6 +346,31 @@ function mapDeal(d, { uid, accountId, symbolMap, lotSizeMap, accountLabel, openT
     createdAt: Date.now(),
     updatedAt: Date.now(),
   };
+}
+
+// Fills per position from the deal list: more than one opening fill = scaled
+// in; a closing deal that leaves volume open = a partial close. Only stated
+// when the position's opening deals are in the list (else unknown, left out).
+function positionStats(raw) {
+  const st = { open: {}, close: {} };
+  raw.forEach((d) => {
+    const pid = String(d.positionId || ''); if (!pid) return;
+    const ts = Number(d.executionTimestamp || d.createTimestamp || 0), vol = Number(d.filledVolume || d.volume || 0);
+    (d.closePositionDetail ? (st.close[pid] = st.close[pid] || []) : (st.open[pid] = st.open[pid] || [])).push({ ts, vol, px: Number(d.executionPrice || 0), id: String(d.dealId || '') });
+  });
+  Object.keys(st.open).forEach((k) => st.open[k].sort((a, b) => a.ts - b.ts));
+  Object.keys(st.close).forEach((k) => st.close[k].sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id)));
+  return st;
+}
+function posFacts(d, st, lotSize) {
+  const pid = String(d.positionId || ''), opens = st.open[pid] || [];
+  if (!opens.length) return {};
+  const out = { entryDeals: opens.length, exitDeals: (st.close[pid] || []).length };
+  const inVol = opens.reduce((a, x) => a + x.vol, 0);
+  let upTo = 0; for (const c of st.close[pid] || []) { upTo += c.vol; if (c.id === String(d.dealId || '')) break; }
+  if (inVol > 0 && upTo < inVol - 1e-9) out.partial = true;
+  if (opens.length > 1) out.fills = opens.slice(0, 10).map((x) => ({ p: x.px, v: lotSize > 0 ? Math.round(x.vol / lotSize * 100) / 100 : x.vol / 100, t: x.ts })).filter((x) => x.p > 0);
+  return out;
 }
 
 // Order history for the positions closed in [from, to], grouped by positionId.
@@ -435,7 +484,8 @@ async function fetchAccountDeals(session, account, { uid, from, to }) {
   // Resolve each traded symbol's lotSize (needed to convert volume → real lots).
   const lotSizeMap = await ensureLotSizes(session, ctid, closingDeals.map((d) => d.symbolId));
   const ordersByPos = closingDeals.length ? await fetchOrdersByPosition(session, ctid, closingDeals, { from, to }) : {};
-  const out = closingDeals.map((d) => mapDeal(d, { uid, accountId: ctid, symbolMap, lotSizeMap, accountLabel, openTsByPos, ordersByPos }));
+  const posStats = positionStats(raw);
+  const out = closingDeals.map((d) => mapDeal(d, { uid, accountId: ctid, symbolMap, lotSizeMap, accountLabel, openTsByPos, ordersByPos, posStats }));
   console.log('[ctrader] account', ctid, '(' + accountLabel + '):', seen, 'deals seen,', out.length, 'closed trades mapped');
   return { trades: out, accountLabel, ctid, isLive: !!account.isLive };
 }

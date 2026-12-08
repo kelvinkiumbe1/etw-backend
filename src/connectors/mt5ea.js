@@ -11,6 +11,7 @@ const crypto = require('crypto');
 const store = require('../store');
 const { getSessionFromTime } = require('../tradeMapper');
 const cashflows = require('../cashflows');
+const tradeMgmt = require('../tradeMgmt');
 
 // Mint (or reuse) a key for this user+account.
 async function register(uid, accountId) {
@@ -91,6 +92,34 @@ function journalTf(v) {
   return '';
 }
 
+// Broker facts the EA reads from MT5 history (v1.05+ close reason / stop status,
+// v1.14 / journal EA v1.09 entry type, platform, fills). Only known values pass.
+const CLOSE_REASONS = new Set(['STOP_LOSS', 'TAKE_PROFIT', 'STOP_OUT', 'MANUAL', 'MANUAL_MOBILE', 'MANUAL_WEB', 'EA', 'OTHER']);
+const ENTRY_TYPES = new Set(['market', 'limit', 'stop', 'stop_limit']);
+const VIAS = new Set(['desktop', 'mobile', 'web', 'ea']);
+function px(v) { const s = String(v == null ? '' : v).trim(); return /^-?\d+(\.\d+)?$/.test(s) && Number(s) > 0 ? s.slice(0, 20) : ''; }
+function int(v, max) { const x = Math.round(Number(v)); return Number.isFinite(x) && x >= 0 && x <= max ? x : null; }
+function brokerFacts(t) {
+  const o = {};
+  const cr = String(t.closeReason || '').toUpperCase(); if (CLOSE_REASONS.has(cr)) o.closeReason = cr;
+  const ss = String(t.slStatus || '').toUpperCase(); if (ss === 'PLACED' || ss === 'NONE') o.slStatus = ss;
+  ['openSl', 'closeSl', 'openTp', 'closeTp', 'orderSl', 'orderTp'].forEach((k) => { const v = px(t[k]); if (v) o[k] = v; });
+  const et = String(t.entryType || '').toLowerCase(); if (ENTRY_TYPES.has(et)) o.entryType = et;
+  const ev = String(t.entryVia || '').toLowerCase(); if (VIAS.has(ev)) o.entryVia = ev;
+  const pw = int(t.pendingWaitSec, 400 * 86400); if (pw != null && o.entryType && o.entryType !== 'market') o.pendingWaitSec = pw;
+  const ed = int(t.entryDeals, 1000); if (ed) o.entryDeals = ed;
+  const xd = int(t.exitDeals, 1000); if (xd) o.exitDeals = xd;
+  const pv = Number(t.posVolume); if (Number.isFinite(pv) && pv > 0) o.posVolume = Math.round(pv * 100) / 100;
+  if (t.partial === true || t.partial === 'true') o.partial = true;
+  if (Array.isArray(t.fills) && t.fills.length > 1) {
+    const f = t.fills.slice(0, 10).map((x) => ({ p: Number(x && x.p) || 0, v: Number(x && x.v) || 0, t: Number(x && x.t) || 0 })).filter((x) => x.p > 0 && x.v > 0);
+    if (f.length > 1) o.fills = f;
+  }
+  if (t.eaV) o.eaV = String(t.eaV).slice(0, 8);
+  return o;
+}
+function slotOf(key) { return 'k' + crypto.createHash('sha256').update(String(key)).digest('hex').slice(0, 16); }
+
 function normalize(t, uid, accountId) {
   const openMs = Number(t.tradeDate) || Date.now();
   const m = money(t);
@@ -127,6 +156,7 @@ function normalize(t, uid, accountId) {
     ...(tf ? { timeframe: tf, entryTfSource: 'mt5-chart', tags: [tf] } : {}),
     ticket: String(t.ticket || ''),
     positionId: t.positionId ? String(t.positionId) : '',
+    ...brokerFacts(t),
     source: 'mt5-ea', rr: '', notes: '', rules: '', psychology: '', model: '',
     accountId: accountId || '', createdAt: Date.now(), updatedAt: Date.now(),
   };
@@ -254,6 +284,9 @@ async function push(key, trades, meta, cash) {
     }).filter(Boolean);
     await cashflows.writeCash(cdocs).catch((e) => console.warn('[mt5ea] cash write:', e.message));
   }
+  // How each position was handled while open (SL / TP moves, adds, pending order),
+  // from the snapshots this key sent. Never blocks the import.
+  if (docs.length) { try { await tradeMgmt.attach(uid, slotOf(key), docs); } catch (e) { console.warn('[mt5ea] trade management:', e.message); } }
   if (docs.length) { await store.writeTrades(docs); store.indexTrades(uid, docs); }
   // A position that just closed comes off the dashboard's open positions at once,
   // even when the next positions snapshot is a while away (hosted runs, EA closed).
@@ -294,6 +327,7 @@ async function dropClosedPositions(uid, docs) {
   const ids = new Set(), keys = [];
   const norm = (v) => String(v || '').trim().replace(/-/g, '.').replace('T', ' ').slice(0, 19);
   docs.forEach((t) => {
+    if (t.partial) return;                 // EA v1.14: volume is still open
     if (t.positionId) ids.add(String(t.positionId));
     if (t.openTime) keys.push({ pair: String(t.pair || '').toUpperCase(), dir: t.direction, at: norm(t.openTime), lot: parseFloat(t.lot) || 0 });
   });
@@ -333,9 +367,19 @@ async function positions(key, list, meta) {
     sl: num(p.sl), tp: num(p.tp),
     pnl: num(p.profit != null ? p.profit : p.pnl), swap: num(p.swap),
     openTime: String(p.time || p.openTime || '').slice(0, 25),
+    ...(p.pid ? { pid: String(p.pid).slice(0, 32) } : {}),
     ...(!k.hosted && journalTf(p.entryTf) ? { tf: journalTf(p.entryTf) } : {}),
   })).filter((p) => p.id && p.pair);
-  const slot = 'k' + require('crypto').createHash('sha256').update(String(key)).digest('hex').slice(0, 16);
+  const slot = slotOf(key);
+  // Record what changed since the last snapshot (SL / TP moves, size added or
+  // reduced, pending orders placed / moved / removed). "tx" snapshots are sent the
+  // moment the trader acts (EA v1.14 live mode, journal EA v1.09), so their times are exact.
+  try {
+    await tradeMgmt.record(k.uid, slot, {
+      positions: clean.map((p) => ({ pid: p.pid || p.id, pair: p.pair, dir: p.dir, lots: p.lots, entry: p.entry, sl: p.sl, tp: p.tp })),
+      orders: Array.isArray(meta && meta.orders) ? meta.orders.slice(0, 100) : null,
+    }, { at: Date.now(), exact: String((meta && meta.why) || '') === 'tx', complete: true });
+  } catch (e) { console.warn('[mt5ea] trade management record:', e.message); }
   await store.db.collection('brokerPositions').doc(k.uid).set({
     mt5: { [slot]: {
       at: Date.now(), accountId: k.accountId || '', hosted: !!k.hosted,
@@ -354,4 +398,4 @@ async function positions(key, list, meta) {
   return clean.length;
 }
 
-module.exports = { register, registerHosted, revoke, push, positions, _test: { normalize, journalTf } };
+module.exports = { register, registerHosted, revoke, push, positions, _test: { normalize, journalTf, brokerFacts } };
