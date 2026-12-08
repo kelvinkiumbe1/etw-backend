@@ -458,6 +458,7 @@ const APPCHECK_EXEMPT = [
   /^\/api\/admin\//,
   // Unsubscribe links are opened from an email, and mail apps post to them for one-click unsubscribe.
   /^\/api\/email\/unsubscribe/,
+  /^\/api\/email\/reviews/,
   // Brevo's inbound-email webhook (Prop Firm Sync by email), authenticated by PROPMAIL_SECRET in its URL.
   /^\/api\/propmail\/inbound\//,
 ];
@@ -800,7 +801,7 @@ app.post('/api/mt5/positions', eaLimiter, async (req, res) => {
   const b = req.body || {};
   const key = req.headers['x-etw-key'] || b.key || '';
   try {
-    const n = await mt5ea.positions(key, b.positions, { login: b.login, server: b.server, currency: b.currency, balance: b.balance, equity: b.equity });
+    const n = await mt5ea.positions(key, b.positions, { login: b.login, server: b.server, currency: b.currency, balance: b.balance, equity: b.equity, orders: b.orders, why: b.why });
     res.json({ ok: true, n });
   } catch (e) { res.status(e.status || 500).json({ error: e.message }); }
 });
@@ -2535,6 +2536,8 @@ app.all('/api/cron/subscriptions', authLimiter, async (req, res) => {
     try { mt5Pro = await sweepDirectPlans(); } catch (e) { mt5Pro = { error: e.message }; }
     let trials = null;
     try { trials = await trial.sweep(); } catch (e) { trials = { error: e.message }; }
+    // Review emails also run hourly in-process; this catches a server that slept.
+    require('./src/reviewMail').run().catch((e) => console.warn('[review] cron run:', e.message));
     res.json({ ok: true, ...r, gumroad: gumroadSweep, mt5Pro, trials });
   } catch (e) {
     console.error('cron/subscriptions:', e.message);
@@ -3586,6 +3589,26 @@ app.post('/api/email/unsubscribe', authLimiter, async (req, res) => {
     console.log('[unsubscribe]', uid);
     res.type('html').send(unsubPage('You’re unsubscribed', 'You won’t get product update emails from ETW Journal any more. Your account and journal are unaffected.'));
   } catch (e) { console.error('unsubscribe:', e.message); res.status(500).type('html').send(unsubPage('Something went wrong', 'Please try again in a minute.')); }
+});
+
+// ── Journal review emails (weekly / monthly / quarterly / yearly) ────────
+// Built from each member's own journal and sent the morning after each period
+// ends in their time zone; periods ending the same day share one email. See
+// src/reviewMail.js for every sending rule (live paid plans only, once per
+// period, daily cap, opt-out). REVIEW_EMAILS=off switches it off.
+require('./src/reviewMail').mount(app, {
+  db, admin, email, appUrl: APP_URL.replace(/\/+$/, ''), backendBase, brandLogo: BRAND_LOGO_URL,
+  hmacKey: unsubKey, secretMatches, unsubPage, isComp: access.isComp,
+  requireAuth, requireAdmin, limiter: rl(60 * 1000, 20, 'Too many requests.'),
+  // Journal accounts the plan unlocks, in the order the app shows them (the
+  // first is the login's own journal; extra ones store trades as uid__id).
+  accountsFor: async (uid, plan) => {
+    let docs = [];
+    try { const s = await db.collection('users').doc(uid).collection('accounts').orderBy('created', 'asc').get(); docs = s.docs.map((d) => Object.assign({ id: d.id }, d.data() || {})); } catch (e) { docs = []; }
+    const allowed = (PLAN_LIMITS[plan] || PLAN_LIMITS.essential).accounts;
+    if (!docs.length) return [{ id: 'main', name: 'Main journal', du: uid, main: true }];
+    return docs.slice(0, allowed).map((d, i) => ({ id: d.id, name: String(d.name || (i === 0 ? 'Main journal' : 'Account ' + (i + 1))), du: i === 0 ? uid : uid + '__' + d.id, main: i === 0 }));
+  },
 });
 
 // A plan counts as live while active and unexpired (a Gumroad membership stays
