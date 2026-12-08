@@ -108,8 +108,9 @@ function lastCompleted(type, now, tz) {
   const Y = p.y - 1;
   return { type: 'year', key: 'y:' + Y, start: midnight(Y, 1, 1, tz), end: midnight(Y + 1, 1, 1, tz), endDay: ymd(Y, 12, 31), label: String(Y), range: String(Y), short: String(Y), name: 'year' };
 }
-// The period just before `per` (for "vs last week").
-function previous(per, tz) { return lastCompleted(per.type, per.start - HOUR, tz); }
+// The period just before `per` (for "vs last week"): an hour into `per`, the
+// most recently completed period is exactly the one before it.
+function previous(per, tz) { return lastCompleted(per.type, per.start + HOUR, tz); }
 
 // Periods to send now, grouped so periods ending the same day share one email.
 // sent: { week: key, month: key, … }. Oldest group first.
