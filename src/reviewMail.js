@@ -665,6 +665,90 @@ async function build(user, plan, tz, group, opts) {
   return { subject: subjectFor(A), html: emailHtml(user.displayName, A, charts, unsub), text: emailText(user.displayName, A, unsub), unsub, A };
 }
 
+// ── members whose plan lapsed: a monthly "your journal is still here" ──
+// Built from their own journal, but only a preview: the headline numbers, the
+// chart, the single biggest gain and cost, and the psychology score. The full
+// breakdown, fixes, tilt check and the weekly reviews stay with a paid plan.
+const LAPSED_GRACE = 3 * DAY;   // a renewal still landing is not a lapse
+function lapsedMonths() { const n = parseInt(process.env.REVIEW_LAPSED_MONTHS == null ? '6' : process.env.REVIEW_LAPSED_MONTHS, 10); return isFinite(n) ? Math.max(0, Math.min(24, n)) : 6; }
+function lapsedHtml(name, a, chart, unsubUrl, endedAt, tz) {
+  const nm = esc(S(name).trim().split(/\s+/)[0] || '');
+  const ep = parts(endedAt, tz), ended = dayLabel(ymd(ep.y, ep.m, ep.d)).replace(/^\w+ /, '') + ' ' + ep.y;
+  const lockedRows = ['Fix next: what to change, worked out from your own trades', 'Best and worst day, instrument, strategy, time, session and timeframe', 'The full psychology breakdown and tilt check', 'This review after every week, month, quarter and year', 'Broker auto-sync, so new trades journal themselves']
+    .map((t, i) => `<tr><td style="padding:9px 0;${i ? 'border-top:1px solid ' + C.line + ';' : ''}font-size:14px;line-height:1.45;color:${C.ink}">${t}</td></tr>`).join('');
+  const ps = a.ps ? card('Psychology index', rows(row(`${a.ps.band.n}`, `${a.ps.sc.index} <span style="font-weight:400;color:${C.muted}">out of 100</span>`, C.ink, plural(a.ps.n, 'synced trade') + ' judged against your own baselines', true))) : '';
+  const pre = a.cost[0] ? `Your biggest cost in ${a.per.label}: ${strip(a.cost[0].what)}, ${money(a.cost[0].net)}.` : `${a.per.label} in your journal: ${money(a.st.net)}.`;
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light"><title>Your journal is still here</title>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;600;700;800&amp;family=Outfit:wght@800;900&amp;display=swap" rel="stylesheet">
+<style>@media (max-width:480px){.wrap{padding:0!important}.shell{border-radius:0!important}.kv{font-size:19px!important}.kc{padding:12px 10px 10px!important}}@media (max-width:350px){.kv{font-size:16px!important}}</style></head>
+<body style="margin:0;padding:0;background:${C.page};-webkit-text-size-adjust:100%"><div style="display:none;max-height:0;overflow:hidden;opacity:0;color:transparent">${esc(pre)}&#8199;&#65279;&#847;&#8199;&#65279;&#847;</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${C.page}"><tr><td class="wrap" align="center" style="padding:20px 10px">
+<table class="shell" role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:${C.page};border-radius:12px;overflow:hidden;font-family:${FONT};color:${C.ink}">
+<tr><td style="background:${C.bar};padding:14px 16px"><table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td valign="middle" style="padding-right:10px"><img src="${esc(D.brandLogo)}" width="36" height="36" alt="" style="display:block;border:0;border-radius:9px"></td>
+<td valign="middle" style="font-family:${HEAD};font-size:19px;font-weight:900;letter-spacing:.5px;color:#ffffff;white-space:nowrap">ETW <span style="color:${C.mark}">JOURNAL</span></td></tr></table></td></tr>
+<tr><td style="background:${C.card};border-bottom:1px solid ${C.line};padding:14px 16px">
+<div style="font-family:${HEAD};font-size:21px;font-weight:900;color:${C.ink}">Your journal is still here</div>
+<div style="font-size:13px;color:${C.muted};margin-top:3px">${nm ? 'Hi ' + nm + '. ' : ''}Your plan ended on ${esc(ended)}. Every trade you journaled is still saved. This is ${esc(a.per.label)}, your last month of trades.</div></td></tr>
+<tr><td style="padding:18px 16px 4px">
+<div style="font-family:${HEAD};font-size:19px;font-weight:800;color:${C.ink};margin:0 0 12px">${esc(periodTitle(a.per))}</div>
+${kpis(a)}${chartBlock(a, chart)}${moneyRows('What made you money', a.made.slice(0, 1))}${moneyRows('What cost you money', a.cost.slice(0, 1))}${ps}
+${card('With your plan back', rows(lockedRows))}
+</td></tr>
+<tr><td align="center" style="padding:10px 16px 6px"><a href="${esc(D.appUrl + '/payment')}" style="display:inline-block;background:${C.accent};color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:13px 28px;border-radius:8px">Reactivate my plan</a></td></tr>
+<tr><td align="center" style="padding:4px 16px 22px;font-size:12.5px;color:${C.muted}">Plans from $7 a month. Cancel any time.</td></tr>
+<tr><td style="padding:16px 16px 24px;border-top:1px solid ${C.line};font-size:12px;line-height:1.6;color:${C.muted}">Nothing in your journal has been deleted. This is a summary of your own past trades, not financial advice.<br>
+You get this because you had an ETW Journal plan. <a href="${esc(unsubUrl)}" style="color:${C.muted}">Stop review emails</a></td></tr>
+</table></td></tr></table></body></html>`;
+}
+function lapsedText(name, a, unsubUrl) {
+  const nm = S(name).trim().split(/\s+/)[0], st = a.st, L = [];
+  L.push((nm ? 'Hi ' + nm + '. ' : '') + 'Your journal is still here. Every trade you journaled is still saved.', '', a.per.label.toUpperCase() + ', your last month of trades',
+    `Net P&L ${money(st.net)} | ${st.n} trades | Win % ${st.wr == null ? '-' : pct(st.wr)} | Profit factor ${st.pf == null ? '-' : st.pf.toFixed(2)}`);
+  if (a.made[0]) L.push('Made you money: ' + strip(a.made[0].what) + ', ' + money(a.made[0].net));
+  if (a.cost[0]) L.push('Cost you money: ' + strip(a.cost[0].what) + ', ' + money(a.cost[0].net));
+  if (a.ps) L.push('Psychology index: ' + a.ps.sc.index + ' out of 100, ' + a.ps.band.n);
+  L.push('', 'Reactivate your plan: ' + D.appUrl + '/payment', '', 'Stop review emails: ' + unsubUrl);
+  return L.join('\n');
+}
+// The month of their most recent trade, analysed. null when there is nothing
+// recent enough to show.
+async function buildLapsed(user, plan, tz, endedAt, now, opts) {
+  const J = await loadJournal(user.uid, plan);
+  if (!J.trades.length) return null;
+  const last = J.trades[J.trades.length - 1];
+  if (now - last.o > (lapsedMonths() + 1) * 31 * DAY) return null;
+  const lp = parts(last.o, tz);
+  const per = lastCompleted('month', midnight(lp.y, lp.m + 1, 1, tz) + HOUR, tz);
+  psych.setTimeZone(tz);
+  const P = psych.analyse(J.raw.filter((t) => !isDemo(t) && openMs(t) < per.end));
+  const a = analysePeriod(per, previous(per, tz), J, P, tz);
+  if (!a) return null;
+  a.tz = tz;
+  let chart = '';
+  if (!(opts && opts.noUpload)) { try { chart = await uploadChart(reviewChartPng(a.equity, a.bars)); } catch (e) { chart = ''; } }
+  const unsub = await reviewsOffUrl(user.uid);
+  return { subject: `${per.label} in your journal: ${money(a.st.net)} over ${plural(a.st.n, 'trade')}`, html: lapsedHtml(user.displayName, a, chart, unsub, endedAt, tz), text: lapsedText(user.displayName, a, unsub), unsub, A: [a] };
+}
+// Paid plans that ended between 3 days and REVIEW_LAPSED_MONTHS (default 6)
+// months ago. Not: refunds and disputes (revoked), comp accounts, free trials
+// that never paid, anyone back on a live plan, anyone who opted out of review
+// emails or product updates.
+async function lapsedMembers(now) {
+  const months = lapsedMonths(); if (!months) return [];
+  const snap = await D.db.collection('users').where('subscription.expiresAt', '>=', now - months * 31 * DAY).where('subscription.expiresAt', '<', now - LAPSED_GRACE).limit(3000).get();
+  const out = [];
+  for (const doc of snap.docs) {
+    const d = doc.data() || {}, sub = d.subscription || {};
+    if (sub.comp || sub.status === 'revoked' || !Number(sub.startedAt)) continue;
+    if (d.emailPrefs && (d.emailPrefs.reviews === false || d.emailPrefs.announcements === false)) continue;
+    let user = null; try { user = await D.admin.auth().getUser(doc.id); } catch (e) { continue; }
+    if (!user || !user.email || user.disabled || planOf(user, now)) continue;
+    out.push({ user, plan: String(sub.plan || 'essential').toLowerCase(), tz: validTz(d.reviewTz) ? d.reviewTz : 'UTC', endedAt: Number(sub.expiresAt) });
+  }
+  return out;
+}
+
 // ── opt-out link (signed per user; separate from product updates) ─
 async function token(uid) { return crypto.createHmac('sha256', await D.hmacKey()).update('reviews|' + uid).digest('base64url').slice(0, 32); }
 async function reviewsOffUrl(uid) { return D.backendBase() + '/api/email/reviews?u=' + encodeURIComponent(uid) + '&t=' + (await token(uid)); }
@@ -675,9 +759,9 @@ async function checkToken(q) {
 }
 
 // ── who gets it ────────────────────────────────────────────────
-function planOf(user) {
+function planOf(user, now) {
   const c = user.customClaims || {};
-  const live = c.subscribed === true && (!c.expiresAt || Date.now() < Number(c.expiresAt));
+  const live = c.subscribed === true && (!c.expiresAt || (now || Date.now()) < Number(c.expiresAt));
   if (live) { if (c.trial === 'full') return null; return String(c.plan || 'essential').toLowerCase(); }
   if (user.emailVerified === true && D.isComp(user.email)) return 'pro';
   return null;
@@ -709,14 +793,17 @@ async function since() {
   return _since;
 }
 // Count a send against today's cap; false when the cap is reached.
-async function takeQuota(cap) {
+async function takeQuota(cap, kind, kindCap) {
   const today = new Date().toISOString().slice(0, 10);
   let ok = false;
   await D.db.runTransaction(async (tx) => {
     const s = await tx.get(cfgRef()); const d = (s.exists && s.data().day) || {};
-    const n = d.date === today ? Number(d.n || 0) : 0;
-    if (n >= cap) { ok = false; return; }
-    ok = true; tx.set(cfgRef(), { day: { date: today, n: n + 1 } }, { merge: true });
+    const same = d.date === today, n = same ? Number(d.n || 0) : 0, k = same && kind ? Number(d[kind] || 0) : 0;
+    if (n >= cap || (kind && k >= kindCap)) { ok = false; return; }
+    ok = true;
+    const day = { date: today, n: n + 1 }; if (same) Object.keys(d).forEach((x) => { if (x !== 'date' && x !== 'n') day[x] = d[x]; });
+    if (kind) day[kind] = k + 1;
+    tx.set(cfgRef(), { day }, { merge: true });
   });
   return ok;
 }
@@ -804,8 +891,47 @@ async function run(opts) {
         await new Promise((ok) => setTimeout(ok, 300));
       }
     }
+    // Then members whose plan lapsed: once a month, after everyone with a live
+    // plan has had theirs, and within their own smaller daily allowance.
+    if (out.sent < o.limit) await runLapsed(o, out, start, cap);
     return out;
   } finally { _running = false; }
+}
+const _lapsedDone = new Map();   // uid -> month key handled
+async function runLapsed(o, out, start, cap) {
+  const lcap = Math.max(0, parseInt(process.env.REVIEW_LAPSED_MAX_PER_DAY == null ? '100' : process.env.REVIEW_LAPSED_MAX_PER_DAY, 10) || 0);
+  if (!lcap || !lapsedMonths()) return;
+  // only near a month end, in any time zone
+  const mOpen = [-12, 0, 14].some((off) => { const per = lastCompleted('month', o.now + off * HOUR, 'UTC'), end = per.end - off * HOUR; return o.now >= end + (SEND_HOUR - 2) * HOUR && o.now - end <= STALE_DAYS * DAY + 14 * HOUR; });
+  if (!mOpen) return;
+  out.lapsedSent = out.lapsedSent || 0;
+  const list = await lapsedMembers(o.now);
+  for (const m of list) {
+    if (out.sent >= o.limit) return;
+    const per = lastCompleted('month', o.now, m.tz);
+    if (_lapsedDone.get(m.user.uid) === per.key) continue;
+    if (per.end < start || o.now < per.end + SEND_HOUR * HOUR || o.now - per.end > STALE_DAYS * DAY) continue;
+    // claim this month for this person
+    let ok = false;
+    await D.db.runTransaction(async (tx) => {
+      const s = await tx.get(stateRef(m.user.uid)); const d = s.exists ? s.data() : {};
+      if (d.lapsed === per.key) return;
+      if (d.lapsedClaim && d.lapsedClaim.key === per.key && o.now - Number(d.lapsedClaim.at || 0) < CLAIM_MS) return;
+      ok = true; tx.set(stateRef(m.user.uid), { lapsedClaim: { key: per.key, at: o.now } }, { merge: true });
+    });
+    if (!ok) { _lapsedDone.set(m.user.uid, per.key); continue; }
+    const done = (extra) => stateRef(m.user.uid).set(Object.assign({ lapsed: per.key, lapsedClaim: null, lapsedAt: Date.now() }, extra || {}), { merge: true }).then(() => _lapsedDone.set(m.user.uid, per.key));
+    let mail = null;
+    try { mail = await buildLapsed(m.user, m.plan, m.tz, m.endedAt, o.now); }
+    catch (e) { console.warn('[review] lapsed build ' + m.user.uid + ':', e.message); await stateRef(m.user.uid).set({ lapsedClaim: null }, { merge: true }); out.failed++; continue; }
+    if (!mail) { await done({ lapsedSkip: 'no-recent-trades' }); out.noTrades++; continue; }
+    if (!(await takeQuota(cap, 'lapsed', lcap))) { await stateRef(m.user.uid).set({ lapsedClaim: null }, { merge: true }); out.capped = true; return; }
+    const r = await D.email.sendEmailVerbose({ to: m.user.email, toName: m.user.displayName || '', subject: mail.subject, html: mail.html, text: mail.text,
+      headers: { 'List-Unsubscribe': '<' + mail.unsub + '>', 'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click' } });
+    if (r.ok) { await done({ lapsedMessageId: r.messageId || null }); out.sent++; out.lapsedSent++; }
+    else { await done({ lapsedError: r.reason || 'failed' }); out.failed++; if (r.status === 429) return; }
+    await new Promise((res) => setTimeout(res, 300));
+  }
 }
 
 // ── routes ─────────────────────────────────────────────────────
@@ -864,7 +990,9 @@ function mount(app, deps) {
       if (!isFinite(now)) return res.status(400).json({ error: 'at must be a date.' });
       const types = (Array.isArray(b.types) && b.types.length ? b.types : ['week']).filter((x) => TYPES.includes(x));
       const group = types.map((t) => lastCompleted(t, now, tz)).sort((x, y) => ORDER[x.type] - ORDER[y.type]);
-      const mail = await build(user, plan || 'essential', tz, group);
+      // {"lapsed": true} previews the email a member gets after their plan ends
+      const mail = b.lapsed ? await buildLapsed(user, plan || 'essential', tz, Number((u.exists && u.data().subscription || {}).expiresAt) || now - 10 * DAY, now)
+        : await build(user, plan || 'essential', tz, group);
       if (!mail) return res.json({ ok: true, empty: true, plan, tz, periods: group.map((p) => p.key), note: 'No closed trades in these periods.' });
       const out = { ok: true, plan, livePlan: !!plan, tz, periods: group.map((p) => p.key), subject: mail.subject };
       if (b.testTo) {
@@ -892,4 +1020,4 @@ function mount(app, deps) {
 }
 function logRun(r) { if (r && (r.sent || r.failed || r.capped)) console.log('[review] run', JSON.stringify(r)); }
 
-module.exports = { mount, run, _t: { lastCompleted, dueGroups, previous, analysePeriod, normalize, stats, build, emailHtml, planOf, tilt, midnight, parts, setDeps: (d) => { D = d; }, anyWindowOpen } };
+module.exports = { mount, run, _t: { buildLapsed, lapsedMembers, lastCompleted, dueGroups, previous, analysePeriod, normalize, stats, build, emailHtml, planOf, tilt, midnight, parts, setDeps: (d) => { D = d; }, anyWindowOpen } };
