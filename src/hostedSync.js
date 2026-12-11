@@ -35,6 +35,13 @@ const RETRY_EVERY = 10 * MIN;             // worker-side failure (timeout, EA di
 const cooldownMin = String(process.env.HOSTED_SYNC_NOW_COOLDOWN_MIN || '').trim() === '' ? NaN : Number(process.env.HOSTED_SYNC_NOW_COOLDOWN_MIN);
 const SYNC_NOW_COOLDOWN = (Number.isFinite(cooldownMin) && cooldownMin >= 0 ? cooldownMin : 60) * MIN;
 const MAX_LOGIN_FAILS = 3;                // then stop until the user re-enters details
+// An account that has never synced and keeps failing on our side is almost
+// always mis-typed details MT5 cannot even try (e.g. a server name in the
+// broker's list but not for this login): after a day of tries, retry only
+// twice a day so it stops taking worker time from accounts that work.
+// Reconnecting resets the count; "Sync now" still runs it at once.
+const SLOW_AFTER = 24;
+const SLOW_EVERY = 12 * 60 * MIN;
 
 const ref = (id) => store.db.collection(COL).doc(id);
 const docId = (uid, accountKey) => uid + '_' + accountKey;
@@ -328,7 +335,7 @@ function stuckReason(result, detail) {
   if (result === 'wrong_account') return 'worker';
   if (result === 'send_failed') return 'save_failed';
   if (/ea never started|chart symbol/.test(d)) return 'symbols';
-  if (/hung at start-up/.test(d)) return 'worker';
+  if (/hung at start-up/.test(d)) return 'no_login';
   if (/did not finish synchroniz/.test(d)) return 'broker_slow';
   return 'other';
 }
@@ -337,6 +344,7 @@ const STUCK_MSG = {
   symbols: () => 'We are matching your broker\'s symbol names for this account. Sync retries automatically — no action needed.',
   broker_slow: () => 'Your broker is slow to send this account\'s data. We keep retrying automatically — no action needed.',
   save_failed: () => 'Trades were found but could not be saved. We are looking into it — no action needed.',
+  no_login: (s) => 'MetaTrader opened but never tried to log in to "' + s + '". This usually means the server name or login number does not match your account. Check both exactly as shown in MetaTrader (File → Login to Trade Account) or in your broker\'s welcome email, then disconnect and connect again.',
   worker: (s) => 'Our sync server could not open MetaTrader for the server "' + s + '". We are looking into it and keep retrying automatically — no action needed.',
   other: () => 'This account has not synced in the last few tries. We keep retrying automatically. If it lasts more than a day, please contact support.',
 };
@@ -501,7 +509,8 @@ async function report(workerId, { jobId, leaseId, result, sent, failed, openPosi
   } else {
     // send_failed / ea_failed / timeout are on our side, not the user's.
     patch.workerFails = (d.workerFails || 0) + 1;
-    patch.dueAt = now + RETRY_EVERY * Math.min(patch.workerFails, 6);
+    patch.dueAt = now + ((!d.everSynced && patch.workerFails >= SLOW_AFTER)
+      ? SLOW_EVERY : RETRY_EVERY * Math.min(patch.workerFails, 6));
     console.warn('[hosted]', jobId, result, 'x' + patch.workerFails, String(detail || '').slice(0, 200));
     status = (!d.everSynced && patch.workerFails >= 3)
       ? { status: 'error', syncing: false, error: STUCK_MSG[stuckReason(result, detail)](d.server), errorCode: 'sync_stuck', live: false }
