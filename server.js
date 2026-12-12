@@ -1062,7 +1062,8 @@ app.post('/api/bybit/disconnect', requireAuth, withSpace, async (req, res) => {
 // ── Interactive Brokers (Flex Web Service) ─────────────────
 // Token + Activity Flex Query ID. Checked with IB before we answer, so a wrong
 // token or query fails in the form; the report import then runs in the background.
-app.post('/api/ibkr/connect', authLimiter, requireAuth, withSpace, requireSub, async (req, res) => {
+// Pro / Ultra only (2026-12-12), like every futures platform.
+app.post('/api/ibkr/connect', authLimiter, requireAuth, withSpace, requirePro, async (req, res) => {
   const { token, queryId, journalAccountId } = req.body || {};
   const tok = String(token || '').trim(), qid = String(queryId || '').trim();
   if (!tok || !qid) return res.status(400).json({ error: 'Your Flex token and Query ID are both required.' });

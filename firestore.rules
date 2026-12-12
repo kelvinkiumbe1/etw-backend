@@ -67,6 +67,17 @@ service cloud.firestore {
           || request.resource.data.keys().hasAll(['uid', 'pair', 'updatedAt']);
     }
 
+    // Futures-platform and Interactive Brokers file imports are Pro / Ultra.
+    // The app marks them importKind 'futures'; the names catch older app
+    // versions still open in a browser. Only new trades are checked, so
+    // trades imported earlier stay editable on any plan.
+    function isFuturesImport(d) {
+      return d.get('source', '') == 'file_import'
+          && (d.get('importKind', '') == 'futures'
+              || d.get('brokerName', '') in ['NinjaTrader', 'Tradovate', 'Rithmic', 'TopstepX', 'Sierra Chart',
+                                             'thinkorswim', 'tastytrade', 'Interactive Brokers', 'IBKR', 'Futures']);
+    }
+
     function uidIsValid() {
       return request.resource.data.uid is string
           && request.resource.data.uid.size() > 0;
@@ -168,7 +179,8 @@ service cloud.firestore {
         isDataOwner() ||
         isMentorOf(resource.data.uid)
       );
-      allow create: if hasSub() && isClaimingOwnData() && uidIsValid() && hasRequiredFields();
+      allow create: if hasSub() && isClaimingOwnData() && uidIsValid() && hasRequiredFields()
+                    && (hasPro() || !isFuturesImport(request.resource.data));
       allow update: if hasSub() && isDataOwner() && isClaimingOwnData() && uidIsValid();
       // Deleting own data stays allowed after a lapse — nobody should be locked
       // out of removing their own records.
