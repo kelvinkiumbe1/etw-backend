@@ -271,6 +271,12 @@ function friendlyError(e) {
 }
 const isAuthError = (e) => [1010, 1011, 1012, 1013, 1014, 1015, 1016].includes(e && e.flexCode) || ['wrong_query', 'no_trades_section', 'missing_fields'].includes(e && e.code);
 
+// Pro / Ultra only. Checked again before every fetch, so a plan that lapses or
+// moves to Essential stops syncing without waiting for a restart.
+const PLAN_MSG = (e) => e && e.code === 'pro_required'
+  ? 'Interactive Brokers sync is on the Pro and Ultra plans. Upgrade, then connect again to resume.'
+  : 'Your subscription has ended. Renew, then connect again to resume Interactive Brokers sync.';
+
 async function run(uid, link, creds) {
   await stopSync(uid);
   const state = { timer: null, stopped: false };
@@ -279,6 +285,13 @@ async function run(uid, link, creds) {
   const tick = async (first) => {
     if (state.stopped || state.running) return;
     state.running = true;
+    if (!first) {
+      try { await access.assertAccess(uid, { pro: true }); }
+      catch (e) {
+        if (e.status === 402) { await stopSync(uid); await setStatus(uid, { status: 'error', error: PLAN_MSG(e) }).catch(() => {}); state.running = false; return; }
+        // A failed lookup (network) is not a lapsed plan: keep syncing.
+      }
+    }
     try {
       if (first) await setStatus(uid, { status: 'connecting', error: null, note: 'Fetching your report from Interactive Brokers. This can take a minute or two.' });
       await importOnce(ctx);
@@ -342,10 +355,10 @@ async function resumeAll() {
     const uid = doc.id, link = doc.data();
     setTimeout(async () => {
       try {
-        await access.assertAccess(uid);
+        await access.assertAccess(uid, { pro: true });
         await run(uid, link, JSON.parse(decrypt(link.cred, uid)));
       } catch (e) {
-        if (e.status === 402) { await setStatus(uid, { status: 'error', error: 'Your subscription has ended. Renew to resume Interactive Brokers sync.' }).catch(() => {}); return; }
+        if (e.status === 402) { await setStatus(uid, { status: 'error', error: PLAN_MSG(e) }).catch(() => {}); return; }
         console.error('[ibkr] resume', uid, e.message);
         await setStatus(uid, { status: 'error', error: friendlyError(e) }).catch(() => {});
       }
