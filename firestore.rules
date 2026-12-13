@@ -71,6 +71,11 @@ service cloud.firestore {
     // The app marks them importKind 'futures'; the names catch older app
     // versions still open in a browser. Only new trades are checked, so
     // trades imported earlier stay editable on any plan.
+    // A new account's free trial includes them (claim futTrialEndsAt, written
+    // only by the backend in src/trial.js).
+    function hasFuturesTrial() {
+      return hasSub() && request.time.toMillis() < request.auth.token.get('futTrialEndsAt', 0);
+    }
     function isFuturesImport(d) {
       return d.get('source', '') == 'file_import'
           && (d.get('importKind', '') == 'futures'
@@ -180,7 +185,7 @@ service cloud.firestore {
         isMentorOf(resource.data.uid)
       );
       allow create: if hasSub() && isClaimingOwnData() && uidIsValid() && hasRequiredFields()
-                    && (hasPro() || !isFuturesImport(request.resource.data));
+                    && (hasPro() || hasFuturesTrial() || !isFuturesImport(request.resource.data));
       allow update: if hasSub() && isDataOwner() && isClaimingOwnData() && uidIsValid();
       // Deleting own data stays allowed after a lapse — nobody should be locked
       // out of removing their own records.

@@ -1062,8 +1062,19 @@ app.post('/api/bybit/disconnect', requireAuth, withSpace, async (req, res) => {
 // ── Interactive Brokers (Flex Web Service) ─────────────────
 // Token + Activity Flex Query ID. Checked with IB before we answer, so a wrong
 // token or query fails in the form; the report import then runs in the background.
-// Pro / Ultra only (2026-12-12), like every futures platform.
-app.post('/api/ibkr/connect', authLimiter, requireAuth, withSpace, requirePro, async (req, res) => {
+// Pro / Ultra only (2026-12-12), like every futures platform — or a new
+// account's free trial (claim futTrialEndsAt, src/trial.js).
+async function requireFutures(req, res, next) {
+  try {
+    const a = await access.accessFor(req.uid, null);   // fresh claims: a trial may have started a moment ago
+    if (tokenPlan(req.token) === 'ultra' || access.futuresAllowed(a)) { req.access = a; return next(); }
+    if (!a.active) return res.status(402).json({ error: a.trial === 'full'
+      ? 'Your free trial has ended. Interactive Brokers sync is on the Pro and Ultra plans.'
+      : 'A subscription is required to use this feature.', code: 'subscription_required' });
+    return res.status(402).json({ error: 'Interactive Brokers and futures platforms are on the Pro and Ultra plans.', code: 'pro_required', plan: a.plan || null });
+  } catch (e) { console.error('requireFutures:', e.message); res.status(500).json({ error: 'Access check failed.' }); }
+}
+app.post('/api/ibkr/connect', authLimiter, requireAuth, withSpace, requireFutures, async (req, res) => {
   const { token, queryId, journalAccountId } = req.body || {};
   const tok = String(token || '').trim(), qid = String(queryId || '').trim();
   if (!tok || !qid) return res.status(400).json({ error: 'Your Flex token and Query ID are both required.' });
@@ -1794,6 +1805,33 @@ function emailShell(title, bodyHtml, ctaText, ctaLink) {
 }
 
 // Signed-in user requests their verification email.
+// A new account whose free trial waits for its email to be confirmed: send the
+// link once by itself (claimed in a transaction, so two tabs send one email).
+async function sendTrialVerifyOnce(user) {
+  if (!user || !user.email || user.emailVerified) return false;
+  const ref = db.collection('trialVerifyMail').doc(user.uid);
+  const first = await db.runTransaction(async (tx) => {
+    const s = await tx.get(ref);
+    if (s.exists) return false;
+    tx.create(ref, { at: Date.now() });
+    return true;
+  });
+  if (!first) return true;   // sent before
+  let sent = false;
+  try {
+    const link = await admin.auth().generateEmailVerificationLink(user.email, actionSettings);
+    sent = await email.sendEmail({
+      to: user.email, toName: user.displayName || '',
+      subject: 'Confirm your email to start your ETW Journal free trial',
+      html: emailShell('Confirm your email',
+        `<p>Welcome to ETW Journal${user.displayName ? ', ' + escapeHtml(user.displayName) : ''}! Confirm your email address and your ${trial.AUTO_DAYS}-day free trial starts straight away — no card needed.</p>`,
+        'Confirm email', link),
+    });
+  } catch (e) { console.warn('trial verify mail:', e.message); }
+  if (!sent) await ref.delete().catch(() => {});   // try again on the next app open
+  return sent;
+}
+
 app.post('/api/auth/send-verification', authLimiter, requireAuth, async (req, res) => {
   try {
     const user = await admin.auth().getUser(req.uid);
@@ -3870,7 +3908,7 @@ app.post('/api/admin/tokens', authLimiter, requireAdmin, async (req, res) => {
 // "What access do I have?" — also auto-grants comp accounts on first check.
 app.get('/api/subscribe/me', requireAuth, async (req, res) => {
   try {
-    const user = await admin.auth().getUser(req.uid);
+    let user = await admin.auth().getUser(req.uid);
     // Verified only: anyone can sign up with an address they don't own.
     if (user.emailVerified === true && isComp(user.email)) {
       const c = user.customClaims || {};
@@ -3904,6 +3942,20 @@ app.get('/api/subscribe/me', requireAuth, async (req, res) => {
         subDoc = (us2.exists && us2.data().subscription) || {};
       }
     } catch (e) { console.warn('subscribe/me membership check:', e.message); }
+
+    // A new account's free trial starts by itself the first time the app asks
+    // (src/trial.js decides who qualifies and sets the claims; the client only asks).
+    let autoTrial = null;
+    try {
+      const c1 = user.customClaims || {};
+      if (!access.claimActive(c1) && !c1.trial) {
+        autoTrial = await trial.autoStart(req.uid, { deviceId: req.get('X-ETW-Device') || '', ip: req.ip || '' });
+        if (autoTrial && autoTrial.started) user = await admin.auth().getUser(req.uid);
+        // Signed up with email and password: the trial waits for the address to be
+        // confirmed, so send the confirmation link once, without being asked.
+        if (autoTrial && autoTrial.reason === 'unverified') autoTrial.verifySent = await sendTrialVerifyOnce(user).catch(() => false);
+      }
+    } catch (e) { console.warn('subscribe/me auto trial:', e.message); }
 
     const a = await access.accessFor(req.uid, null);   // null = always read fresh claims
     const p = tokenPlan(req.token) || planOfAccess(a);
@@ -3939,6 +3991,9 @@ app.get('/api/subscribe/me', requireAuth, async (req, res) => {
     try {
       Object.assign(out, await trial.statusFor(req.uid, user, a));
       if (out.trial) trial.remindLazy(req.uid).catch(() => {});
+      if (autoTrial && autoTrial.started && out.access) out.trialStarted = true;
+      if (autoTrial && !autoTrial.started && autoTrial.code && !out.access) out.trialBlocked = { code: autoTrial.code, error: autoTrial.error };
+      if (autoTrial && autoTrial.verifySent && out.trialOffer) out.trialOffer.verifySent = true;
     } catch (e) { console.warn('subscribe/me trial:', e.message); }
 
     // Auto-renew state for Settings / the plans page. nextChargeAt is the next
