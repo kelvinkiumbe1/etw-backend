@@ -271,11 +271,21 @@ function friendlyError(e) {
 }
 const isAuthError = (e) => [1010, 1011, 1012, 1013, 1014, 1015, 1016].includes(e && e.flexCode) || ['wrong_query', 'no_trades_section', 'missing_fields'].includes(e && e.code);
 
-// Pro / Ultra only. Checked again before every fetch, so a plan that lapses or
-// moves to Essential stops syncing without waiting for a restart.
+// Pro / Ultra only, or a new account's free trial (claim futTrialEndsAt).
+// Checked again before every fetch, so a plan that lapses, moves to Essential
+// or a trial that ends stops syncing without waiting for a restart.
 const PLAN_MSG = (e) => e && e.code === 'pro_required'
   ? 'Interactive Brokers sync is on the Pro and Ultra plans. Upgrade, then connect again to resume.'
-  : 'Your subscription has ended. Renew, then connect again to resume Interactive Brokers sync.';
+  : e && e.code === 'trial_ended'
+    ? 'Your free trial has ended. Interactive Brokers sync is on the Pro and Ultra plans — upgrade, then connect again to resume.'
+    : 'Your subscription has ended. Renew, then connect again to resume Interactive Brokers sync.';
+async function futuresCheck(uid) {
+  const a = await access.accessFor(uid, null);
+  const no = (code, msg) => { const e = new Error(msg); e.status = 402; e.code = code; throw e; };
+  if (!a.active) no(a.trial === 'full' ? 'trial_ended' : 'subscription_required', 'A subscription is required.');
+  if (!access.futuresAllowed(a)) no('pro_required', 'This feature is on the Pro plan.');
+  return a;
+}
 
 async function run(uid, link, creds) {
   await stopSync(uid);
@@ -286,7 +296,7 @@ async function run(uid, link, creds) {
     if (state.stopped || state.running) return;
     state.running = true;
     if (!first) {
-      try { await access.assertAccess(uid, { pro: true }); }
+      try { await futuresCheck(uid); }
       catch (e) {
         if (e.status === 402) { await stopSync(uid); await setStatus(uid, { status: 'error', error: PLAN_MSG(e) }).catch(() => {}); state.running = false; return; }
         // A failed lookup (network) is not a lapsed plan: keep syncing.
@@ -355,7 +365,7 @@ async function resumeAll() {
     const uid = doc.id, link = doc.data();
     setTimeout(async () => {
       try {
-        await access.assertAccess(uid, { pro: true });
+        await futuresCheck(uid);
         await run(uid, link, JSON.parse(decrypt(link.cred, uid)));
       } catch (e) {
         if (e.status === 402) { await setStatus(uid, { status: 'error', error: PLAN_MSG(e) }).catch(() => {}); return; }
