@@ -26,14 +26,16 @@ async function accessFor(uid, tokenClaims) {
   uid = ownerUid(uid);
   if (claimActive(tokenClaims)) {
     return { active: true, plan: tokenClaims.plan || 'essential', expiresAt: tokenClaims.expiresAt || null,
-             trial: tokenClaims.trial || null, mt5TrialEndsAt: Number(tokenClaims.mt5TrialEndsAt) || null };
+             trial: tokenClaims.trial || null, mt5TrialEndsAt: Number(tokenClaims.mt5TrialEndsAt) || null,
+             futTrialEndsAt: Number(tokenClaims.futTrialEndsAt) || null };
   }
   const user = await admin.auth().getUser(uid);
   // Verified only: anyone can sign up with an address they don't own.
   if (user.emailVerified === true && isComp(user.email)) return { active: true, plan: 'pro', comp: true };
   const c = user.customClaims || {};
   return { active: claimActive(c), plan: c.plan || null, expiresAt: c.expiresAt || null,
-           trial: c.trial || null, mt5TrialEndsAt: Number(c.mt5TrialEndsAt) || null };
+           trial: c.trial || null, mt5TrialEndsAt: Number(c.mt5TrialEndsAt) || null,
+           futTrialEndsAt: Number(c.futTrialEndsAt) || null };
 }
 
 // Ultra includes everything in Pro. An expired plan is never Pro, whatever its name.
@@ -46,6 +48,12 @@ const isPro = (a) => !!a && a.active === true && (a.plan === 'pro' || String(a.p
 const mt5TrialLive = (a) => !!a && a.active === true && Number(a.mt5TrialEndsAt || 0) > Date.now();
 const mt5Allowed = (a) => module.exports.isPro(a) || mt5TrialLive(a);
 
+// Futures platforms and Interactive Brokers: Pro / Ultra, or a live plan with an
+// unexpired futures trial (a new account's automatic trial: claim futTrialEndsAt,
+// set only by src/trial.js).
+const futTrialLive = (a) => !!a && a.active === true && Number(a.futTrialEndsAt || 0) > Date.now();
+const futuresAllowed = (a) => module.exports.isPro(a) || futTrialLive(a);
+
 // Throwing variant for non-Express callers (e.g. the EA push path, which is
 // authed by an X-ETW-Key header rather than a Firebase token).
 async function assertAccess(uid, { pro = false } = {}) {
@@ -55,4 +63,4 @@ async function assertAccess(uid, { pro = false } = {}) {
   return a;
 }
 
-module.exports = { accessFor, assertAccess, isComp, isPro, claimActive, ownerUid, COMP_EMAILS, mt5Allowed, mt5TrialLive };
+module.exports = { accessFor, assertAccess, isComp, isPro, claimActive, ownerUid, COMP_EMAILS, mt5Allowed, mt5TrialLive, futTrialLive, futuresAllowed };

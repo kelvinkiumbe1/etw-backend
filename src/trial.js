@@ -28,6 +28,15 @@
 // Trials can be started between TRIAL_OPEN_FROM and TRIAL_OPEN_UNTIL (env,
 // defaults: 1 December 2026 to the end of 31 December 2026, Nairobi time); a
 // trial started on the last day still runs its full 14 days.
+//
+// Automatic trial for new accounts (from 1 January 2027): an account created on
+// or after TRIAL_AUTO_FROM (env, default 2027-01-01 00:00 Nairobi) gets the full
+// trial by itself the first time the app asks /api/subscribe/me — no button.
+// It runs TRIAL_AUTO_DAYS (default 7) and also unlocks futures platforms and
+// Interactive Brokers (claim futTrialEndsAt), which are otherwise Pro / Ultra.
+// Same rules as above: verified email, not disposable, never paid, one per
+// account / mailbox / device, a few a day per network. The account's creation
+// time comes from Firebase Auth, so nobody can make an old account look new.
 const crypto = require('crypto');
 const { admin } = require('./firebaseAdmin');
 const access = require('./access');
@@ -37,6 +46,13 @@ const DAY = 24 * 60 * 60 * 1000;
 const TRIAL_DAYS = Math.max(1, Math.min(31, parseInt(process.env.TRIAL_DAYS || '14', 10) || 14));
 const OPEN_FROM = Date.parse(process.env.TRIAL_OPEN_FROM || '2026-12-01T00:00:00+03:00');
 const OPEN_UNTIL = Date.parse(process.env.TRIAL_OPEN_UNTIL || '2027-01-01T00:00:00+03:00');
+const AUTO_FROM = Date.parse(process.env.TRIAL_AUTO_FROM || '2027-01-01T00:00:00+03:00');
+const AUTO_DAYS = Math.max(1, Math.min(31, parseInt(process.env.TRIAL_AUTO_DAYS || '7', 10) || 7));
+// Created on or after AUTO_FROM (Firebase Auth's own record of sign-up).
+function isNewAccount(user) {
+  const t = Date.parse((user && user.metadata && user.metadata.creationTime) || '');
+  return Number.isFinite(t) && Number.isFinite(AUTO_FROM) && t >= AUTO_FROM;
+}
 
 let D = null;   // { db, withUidLock, emailShell, appUrl, enforceDirectPlan, syncBrevoContact }
 const MAX_PER_IP_DAY = Math.max(1, parseInt(process.env.TRIAL_MAX_PER_IP_DAY || '3', 10) || 3);
@@ -87,6 +103,7 @@ const emailHash = (addr) => sha('trial-email|' + emailKey(addr)).slice(0, 48);
 const mt5Key = (platform, login, server) => sha(String(platform || 'mt5').toLowerCase() + '|' + String(login).trim() + '|' + String(server).trim().toLowerCase()).slice(0, 40);
 
 const fullLive = (c) => !!c && c.trial === 'full' && c.subscribed === true && Number(c.expiresAt) > Date.now();
+const futLive = (c) => Number((c && c.futTrialEndsAt) || 0) > Date.now();
 const mt5Live = (c) => Number((c && c.mt5TrialEndsAt) || 0) > Date.now();
 const fmt = (ms) => new Date(Number(ms)).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Africa/Nairobi' });
 
@@ -103,14 +120,16 @@ async function everCustomer(uid, user) {
 }
 
 // What the pricing card can offer this person right now.
-//   { available, kind:'full'|'mt5', reason, days, until }
+//   { available, kind:'full'|'mt5', reason, days, until, auto, futures }
 // reason when not available: closed · unverified · used · customer · no_email · active
+// auto: a new account's trial (starts by itself, AUTO_DAYS, includes futures).
 async function offerFor(uid, user) {
   user = user || await admin.auth().getUser(uid);
-  const out = { available: false, kind: 'full', days: TRIAL_DAYS, until: OPEN_UNTIL };
+  const auto = isNewAccount(user);
+  const out = { available: false, kind: 'full', days: auto ? AUTO_DAYS : TRIAL_DAYS, until: auto ? null : OPEN_UNTIL, auto, futures: auto };
   const c = user.customClaims || {};
   if (fullLive(c)) return Object.assign(out, { reason: 'active' });
-  if (!isOpen()) return Object.assign(out, { reason: 'closed' });
+  if (!auto && !isOpen()) return Object.assign(out, { reason: 'closed' });
   if (!user.email) return Object.assign(out, { reason: 'no_email' });
   if ((await T().doc(uid).get()).exists) return Object.assign(out, { reason: 'used' });
   if (await everCustomer(uid, user)) return Object.assign(out, { reason: 'customer' });
@@ -151,7 +170,8 @@ async function record(uid, user, kind, endsAt, ctx) {
     const today = dayKey(now);
     const ipN = ipSnap && ipSnap.exists && ipSnap.data().day === today ? Number(ipSnap.data().n || 0) : 0;
     if (ipRef && ipN >= MAX_PER_IP_DAY) fail('Too many free trials have been started from your network today. Please try again tomorrow.', 'trial_network_limit');
-    tx.create(tRef, { uid, kind, startedAt: now, endsAt, days: TRIAL_DAYS, emailHash: kRef.id, devices: devRefs.map((r) => r.id) });
+    tx.create(tRef, { uid, kind, startedAt: now, endsAt, days: ctx.days || TRIAL_DAYS, auto: !!ctx.auto, futures: !!ctx.futures,
+                      emailHash: kRef.id, devices: devRefs.map((r) => r.id) });
     tx.create(kRef, { uid, kind, at: now });
     devRefs.forEach((r, i) => { if (!devSnaps[i].exists) tx.create(r, { uid, kind, at: now }); });
     if (ipRef) tx.set(ipRef, { day: today, n: ipN + 1, at: now });
@@ -183,22 +203,43 @@ async function startFull(uid, ctx) {
       }[offer.reason] || 'The free trial is not available for this account.';
       const e = new Error(msg); e.status = offer.reason === 'active' ? 409 : 403; e.code = 'trial_' + offer.reason; throw e;
     }
-    const endsAt = Date.now() + TRIAL_DAYS * DAY;
-    await record(uid, user, 'full', endsAt, { devices: await devicesOf(uid, ctx.deviceId), ip: String(ctx.ip || '').slice(0, 64) });
+    const days = offer.days || TRIAL_DAYS;
+    const endsAt = Date.now() + days * DAY;
+    await record(uid, user, 'full', endsAt, { devices: await devicesOf(uid, ctx.deviceId), ip: String(ctx.ip || '').slice(0, 64),
+                                              days, auto: !!offer.auto, futures: !!offer.futures });
     try {
       const claims = Object.assign({}, user.customClaims || {}, {
         subscribed: true, plan: 'essential', expiresAt: endsAt,
         trial: 'full', trialEndsAt: endsAt, mt5TrialEndsAt: endsAt,
+        ...(offer.futures ? { futTrialEndsAt: endsAt } : {}),
       });
       await admin.auth().setCustomUserClaims(uid, claims);
     } catch (e) {
       await unrecord(uid, user);
       throw e;
     }
-    console.log('[trial] full trial started for', uid, 'until', new Date(endsAt).toISOString());
+    console.log('[trial]', offer.auto ? 'new-account' : 'full', 'trial started for', uid, 'until', new Date(endsAt).toISOString());
     if (D.syncBrevoContact) D.syncBrevoContact(uid, { force: true }).catch(() => {});
-    return { endsAt, days: TRIAL_DAYS };
+    return { endsAt, days, auto: !!offer.auto, futures: !!offer.futures };
   });
+}
+
+// A new account's trial, started by /api/subscribe/me the first time the app
+// opens. Returns null when the account is not a new one (nothing to do), else
+// { started:true, endsAt, days } or { started:false, reason | code, error }.
+async function autoStart(uid, ctx) {
+  const user = await admin.auth().getUser(uid);
+  if (!isNewAccount(user)) return null;
+  const c = user.customClaims || {};
+  if (c.trial || access.claimActive(c)) return null;   // had one, or already has access
+  const offer = await offerFor(uid, user);
+  if (!offer.available) return { started: false, reason: offer.reason };
+  try {
+    return Object.assign({ started: true }, await startFull(uid, ctx));
+  } catch (e) {
+    if (!e.code) console.warn('[trial] auto start', uid + ':', e.message);
+    return { started: false, code: e.code || 'trial_error', error: e.code ? e.message : 'Could not start your free trial.' };
+  }
 }
 
 // Can this active Essential subscriber start the MT5 trial now?
@@ -257,7 +298,8 @@ async function statusFor(uid, user, a) {
   const out = {};
   if (c.trial === 'full') {
     const ends = Number(c.trialEndsAt || c.expiresAt || 0);
-    out.trial = { kind: 'full', endsAt: ends, active: fullLive(c), daysLeft: Math.max(0, Math.ceil((ends - Date.now()) / DAY)) };
+    out.trial = { kind: 'full', endsAt: ends, active: fullLive(c), daysLeft: Math.max(0, Math.ceil((ends - Date.now()) / DAY)),
+                  futures: futLive(c), futuresEndsAt: Number(c.futTrialEndsAt) || null };
   } else if (c.mt5TrialEndsAt) {
     const ends = Number(c.mt5TrialEndsAt);
     out.trial = { kind: 'mt5', endsAt: ends, active: ends > Date.now() && !!a.active, daysLeft: Math.max(0, Math.ceil((ends - Date.now()) / DAY)) };
@@ -284,14 +326,15 @@ async function claimSend(ref, field) {
   });
 }
 
-function mailFor(kind, stage, endsAt) {
+function mailFor(kind, stage, endsAt, t) {
+  t = t || {};
   const when = fmt(endsAt);
   const pay = D.appUrl + '/payment';
   if (kind === 'full') {
     if (stage === 'ended') return {
       subject: 'Your ETW Journal free trial has ended',
       html: D.emailShell('Your free trial has ended',
-        `<p>Your 14-day free trial ended on <b>${when}</b>.</p>
+        `<p>Your ${Number(t.days) || TRIAL_DAYS}-day free trial ended on <b>${when}</b>.</p>
          <p>Every trade, note and playbook you added is saved. Choose a plan and your journal opens exactly where you left it.</p>`,
         'Choose a plan', pay),
     };
@@ -300,7 +343,7 @@ function mailFor(kind, stage, endsAt) {
       subject: 'Your ETW Journal free trial ends ' + left,
       html: D.emailShell('Your free trial ends ' + left,
         `<p>Your free trial of ETW Journal ends on <b>${when}</b>.</p>
-         <p>To keep journalling, syncing your MT5 accounts and reviewing your stats without a break, choose a plan before then. Nothing you have logged is lost either way.</p>`,
+         <p>To keep journalling, syncing your ${t.futures ? 'MT5 and futures' : 'MT5'} accounts and reviewing your stats without a break, choose a plan before then. Nothing you have logged is lost either way.</p>`,
         'Choose a plan', pay),
     };
   }
@@ -348,7 +391,7 @@ async function remindOne(doc) {
   }
   if (!(await claimSend(doc.ref, field))) return false;
   if (stage === 'd1' && !t.mailD3At) await doc.ref.update({ mailD3At: now }).catch(() => {});
-  const m = mailFor(t.kind, stage, t.endsAt);
+  const m = mailFor(t.kind, stage, t.endsAt, t);
   const ok = await email.sendEmail({ to: user.email, toName: user.displayName || '', subject: m.subject, html: m.html });
   if (!ok) await doc.ref.update({ [field]: admin.firestore.FieldValue.delete() }).catch(() => {});   // try again next sweep
   return ok;
@@ -389,6 +432,6 @@ function init(deps) {
 }
 
 module.exports = {
-  init, isOpen, offerFor, disposable, startFull, mt5OfferFor, startMt5, mt5LoginFree, claimMt5Login,
-  statusFor, sweep, remindLazy, emailKey, mt5Live, fullLive, TRIAL_DAYS, OPEN_FROM, OPEN_UNTIL,
+  init, isOpen, offerFor, disposable, startFull, autoStart, isNewAccount, mt5OfferFor, startMt5, mt5LoginFree, claimMt5Login,
+  statusFor, sweep, remindLazy, emailKey, mt5Live, fullLive, futLive, TRIAL_DAYS, OPEN_FROM, OPEN_UNTIL, AUTO_FROM, AUTO_DAYS,
 };
