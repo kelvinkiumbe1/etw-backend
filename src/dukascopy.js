@@ -23,8 +23,12 @@ const BASE = 'https://datafeed.dukascopy.com/datafeed';
 
 // Our symbol names -> Dukascopy instrument. Prices are int32 x scale.
 const NDX = { code: 'USATECHIDXUSD', scale: 1000, name: 'Nasdaq 100 CFD' };
+const DOW = { code: 'USA30IDXUSD', scale: 1000, name: 'Dow Jones 30 CFD' };
+const SPX = { code: 'USA500IDXUSD', scale: 1000, name: 'S&P 500 CFD' };
 const INSTRUMENTS = {
   NDX, NDX100: NDX, NAS100: NDX, US100: NDX, USTEC: NDX, NAS: NDX, NASDAQ: NDX, NASDAQ100: NDX, USTECH: NDX,
+  US30: DOW, WS30: DOW, DJ30: DOW, DJI30: DOW, DOW30: DOW, US30USD: DOW, USA30: DOW,
+  US500: SPX, SPX500: SPX, SP500: SPX, USA500: SPX, US500USD: SPX,
 };
 
 function instrumentFor(symbol) {
