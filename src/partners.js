@@ -344,7 +344,7 @@ function mount(app, deps) {
     });
     for (const to of APPLICATION_ALERT_EMAILS()) mail(to, 'New partner application: ' + name, '<p><b>' + esc(name) + '</b> (' + esc(out.email) + ', ' + esc(country) + ') applied to the ETW partner program.</p><p>Promotes via: '
       + esc(channels.join(', ')) + '<br>Audience: ' + esc(audience) + '</p>', { title: 'New partner application', admin: true });
-    mail(out.email, 'We received your ETW partner application', '<p>Hi ' + esc(name.split(' ')[0]) + ',</p><p>Thanks for applying to the ETW Journal partner program. We review every application by hand and will email you as soon as it is decided. You can follow its status in your partner portal.</p>', { title: 'Application received' });
+    mail(out.email, 'We received your ETW partner application', '<p>Hi ' + esc(name.split(' ')[0]) + ',</p><p>Thanks for applying to the ETW Journal partner program. We review every application and will email you as soon as it is decided. You can follow its status in your partner portal.</p>', { title: 'Application received' });
     res.json(await partnerView(req.uid));
   }));
 
@@ -713,7 +713,7 @@ function mount(app, deps) {
         email: p.email || '', partnerName: p.name || '', updatedAt: now() }, { merge: true });
     });
     mail(ADMIN_EMAIL(), 'Identity verification to review: ' + legalName, '<p><b>' + esc(p.name) + '</b> (' + esc(p.email) + ') sent their ID for verification: ' + esc(KYC_ID_TYPES[idType]) + ', ' + esc(country) + '.</p>', { title: 'Identity verification to review', admin: true });
-    mail(p.email, 'We received your identity verification', '<p>Thanks. We check every verification by hand and will email you once it is approved. You can withdraw as soon as it is.</p>', { title: 'Verification received' });
+    mail(p.email, 'We received your identity verification', '<p>Thanks. ETW Verify is reviewing your documents, and we will email you as soon as they are approved. You can withdraw once they are.</p>', { title: 'Verification received' });
     res.json({ kyc: await kycView(req.uid) });
   }));
 
