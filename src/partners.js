@@ -3,11 +3,14 @@
 //  ETW PARTNER PROGRAM
 // ══════════════════════════════════════════════════════════════════════════
 // Partners send traders to ETW Journal with a code. A trader who enters a
-// verified code on the payment page pays the partner price (monthly: Essential
-// $5, Pro $12, Ultra $33; quarterly and yearly carry the same monthly saving) on
-// its own Gumroad membership, and the partner earns a commission figure on every
-// paid charge of that membership (Essential $1.50, Pro $3, Ultra $6, whatever
-// the billing period). Commission figures are not money: the partner asks for a
+// verified code on the payment page buys one period of a plan at the partner
+// price (Essential $5, Pro $12, Ultra $33 for a month; 3 and 12 months carry the
+// same monthly saving) as a ONE-TIME Gumroad product: it never renews, so the
+// partner price never repeats on its own. Afterwards the trader continues on the
+// normal auto-renewing memberships at the standard price, unless they enter a
+// valid code again. The partner earns a commission figure (Essential $1.50,
+// Pro $3, Ultra $6) once per trader they bring, on that trader's first paid
+// partner-price purchase. Commission figures are not money: the partner asks for a
 // withdrawal (minimum $45), the owner reviews it, sends the funds and marks it
 // paid from the admin page.
 //
@@ -20,7 +23,9 @@
 //    was re-fetched from Gumroad under our token, is unrefunded, and unlocked
 //    access for a real account. Free trials never reach it. A refund or
 //    chargeback reverses it. One commission per Gumroad sale id (idempotent).
-//  · A partner never earns on their own purchase.
+//  · A partner never earns on their own purchase, and earns once per trader.
+//  · A code can't be used while the trader has an active paid plan: a one-time
+//    purchase would replace that plan (and could cut an auto-renewing one short).
 //  · Balances move only inside Firestore transactions, so two withdrawal
 //    requests at once cannot spend the same dollars.
 // All partner collections are server-only (firestore.rules ends in deny-all).
@@ -31,31 +36,31 @@ const COL = {
   partners: 'partners',
   codes: 'partnerCodes',
   intents: 'partnerIntents',
-  subs: 'partnerSubs',
+  pairs: 'partnerPairs',          // {partnerUid}__{traderUid}: this partner already earned from this trader
   commissions: 'partnerCommissions',
   withdrawals: 'partnerWithdrawals',
   unattributed: 'partnerUnattributed',
   counters: 'partnerCounters',
 };
 
-// The partner-price Gumroad memberships: one product per plan and billing
-// period, so a product pins its own period (a sale can never be read as a longer
-// one). Commission is per paid charge and the same for every period.
+// The partner-price Gumroad products: ONE-TIME purchases (not memberships), one
+// per plan and period, so a product pins its own period (a sale can never be read
+// as a longer one) and nothing renews at the partner price.
 // Permalinks and ids are public. Extra keys: PARTNER_PRODUCT_<PLAN>_<CYCLE>.
 const G = 'https://vincento40.gumroad.com/l/';
 const RAW = {
   essential: { commissionCents: 150, cycles: {
-    monthly:   ['ncfqc',  'qTHS74z4Dv-yIb1Nvid4Pw==', 500,   700],
-    quarterly: ['eaulh',  'sHpHXILOniMR3YKrd_2EUg==', 1300,  1900],
-    yearly:    ['bnfszq', 'P7g0aCDPFFrn3dtx0q4sNA==', 4600,  7000] } },
+    monthly:   ['irmpfs',  'NPEN5JegEXdiMV85UWYCxg==', 500,   700],
+    quarterly: ['iohudl',  '4FOTaTvG9LApXGiJawAZTw==', 1300,  1900],
+    yearly:    ['hkcflm',  'iTwQB7v9suMjuT5JWAwX9Q==', 4600,  7000] } },
   pro: { commissionCents: 300, cycles: {
-    monthly:   ['fccwgk', '0Pcb7e5Z7gFcxWKCshlD-Q==', 1200,  1500],
-    quarterly: ['odpjkb', 'YkFpL1rOYTKzwcIvURspww==', 3400,  4300],
-    yearly:    ['srqnhg', 'iIrYtgzWtfVjLXn4fmNT5w==', 11400, 15000] } },
+    monthly:   ['zoypogf', 'ux7rTYwv2s6fA36KIBX3xQ==', 1200,  1500],
+    quarterly: ['teqybi',  'qOvL8ClXMBeOBT-YAYemPA==', 3400,  4300],
+    yearly:    ['jpvjwe',  'JKKzCzTyZQ6uPJjJd7oflw==', 11400, 15000] } },
   ultra: { commissionCents: 600, cycles: {
-    monthly:   ['saggno', 'gWRDilys1WuPkY4PHlUI-g==', 3300,  3900],
-    quarterly: ['paapv',  'BZo1CFIfqJZvul0G1Ega_g==', 8100,  9900],
-    yearly:    ['tsrhus', 'FuQmInJPt5HtOLk3dDLNIg==', 27700, 34900] } },
+    monthly:   ['scdjzz',  'oZcTqTaTYw7rTe7-rvS85A==', 3300,  3900],
+    quarterly: ['uzbmji',  'Ynk_bli6iW2xbjAyxvVeXw==', 8100,  9900],
+    yearly:    ['ywdsn',   'YCt1XRhsW5Noh_OJYR-H1g==', 27700, 34900] } },
 };
 const CYCLES = ['monthly', 'quarterly', 'yearly'];
 const PRODUCTS = {};
@@ -425,7 +430,17 @@ function mount(app, deps) {
     const ps = await P(c.uid).get();
     if (!ps.exists || ps.data().status !== 'approved') throw httpErr(404, 'That code is not valid.');
     if (buyerEmail && sameMailbox(buyerEmail, ps.data().email)) throw httpErr(400, 'You cannot use your own partner code.');
+    await noActivePaidPlan(buyerUid);
     return { code, partnerUid: c.uid, partner: ps.data() };
+  }
+  // A one-time partner purchase replaces the trader's current plan, so it is only
+  // offered when they have no paid plan running (a free trial is fine).
+  async function noActivePaidPlan(uid) {
+    let c = {};
+    try { c = (await admin.auth().getUser(uid)).customClaims || {}; } catch (e) { return; }
+    if (c.subscribed && Number(c.expiresAt) > now() && c.trial !== 'full') {
+      throw httpErr(409, 'Partner codes can be used when you have no paid plan running. Your current plan stays as it is; you can use a code after it ends.', 'plan_active');
+    }
   }
   const offer = (code, p) => ({
     valid: true, code, partner: p.brand || String(p.name || '').split(' ')[0] || 'an ETW partner',
@@ -449,7 +464,7 @@ function mount(app, deps) {
 
   // ── hooks from settleGumroadSale ──────────────────────────────────────────
   // A verified, unrefunded Gumroad charge just unlocked access for `uid`.
-  async function onPaidSale({ uid, saleId, subscriptionId, recurring, sale }) {
+  async function onPaidSale({ uid, saleId, sale }) {
     const hit = partnerPlanOf(sale);
     if (!hit || !uid || !saleId) return null;
     const plan = hit.plan, cycle = hit.cycle;                    // full-price products never earn commission
@@ -461,20 +476,15 @@ function mount(app, deps) {
     if (orderCents <= 0 || trialFlag(sale.is_free_trial_purchase) || trialFlag(sale.free_trial)) return null;
     const comRef = db.collection(COL.commissions).doc(String(saleId));
     if ((await comRef.get()).exists) return null;                 // this charge is already handled
-    // Who referred this membership: its first charge's attribution, else the
-    // trader's checkout with a code (fresh), which then sticks to the membership.
+    // Who sent this trader: their checkout with a code (fresh, server-recorded).
     let att = null;
-    if (subscriptionId) { const s = await db.collection(COL.subs).doc(String(subscriptionId)).get(); if (s.exists) att = s.data(); }
-    if (!att) {
-      const i = await db.collection(COL.intents).doc(uid).get();
-      if (i.exists && Number(i.data().expiresAt || 0) > now()) {
-        att = { partnerUid: i.data().partnerUid, code: i.data().code, buyerUid: uid, plan, at: now(), email: i.data().email || '' };
-        if (subscriptionId) await db.collection(COL.subs).doc(String(subscriptionId)).set(att, { merge: true });
-        await db.collection(COL.intents).doc(uid).delete().catch(() => {});
-      }
+    const i = await db.collection(COL.intents).doc(uid).get();
+    if (i.exists && Number(i.data().expiresAt || 0) > now()) {
+      att = { partnerUid: i.data().partnerUid, code: i.data().code, buyerUid: uid, plan, at: now(), email: i.data().email || '' };
+      await db.collection(COL.intents).doc(uid).delete().catch(() => {});
     }
     if (!att) {
-      await db.collection(COL.unattributed).doc(String(saleId)).set({ uid, plan, saleId: String(saleId), subscriptionId: subscriptionId || null, orderCents, email: sale.email || '', at: now(), reason: 'no code at checkout' });
+      await db.collection(COL.unattributed).doc(String(saleId)).set({ uid, plan, saleId: String(saleId), orderCents, email: sale.email || '', at: now(), reason: 'no code at checkout' });
       console.warn('[partners] partner-price sale with no code on record:', saleId, uid);
       return null;
     }
@@ -483,10 +493,17 @@ function mount(app, deps) {
       return null;
     }
     const pref = P(att.partnerUid), cref = db.collection(COL.codes).doc(att.code);
+    const pairRef = db.collection(COL.pairs).doc(att.partnerUid + '__' + uid);
     const amount = PRODUCTS[plan].commissionCents;
     const created = await db.runTransaction(async (tx) => {
-      const [cs, ps] = await Promise.all([tx.get(comRef), tx.get(pref)]);
+      const [cs, ps, pair] = await Promise.all([tx.get(comRef), tx.get(pref), tx.get(pairRef)]);
       if (cs.exists) return false;
+      // One commission per partner per trader: a later code purchase by the same
+      // trader still gets the partner price but earns nothing again.
+      if (pair.exists && pair.data().saleId && pair.data().active !== false) {
+        tx.set(db.collection(COL.unattributed).doc(String(saleId)), { uid, plan, saleId: String(saleId), orderCents, at: now(), reason: 'partner already earned from this trader', code: att.code, partnerUid: att.partnerUid, email: sale.email || '' });
+        return false;
+      }
       if (!ps.exists || ps.data().status !== 'approved') {
         tx.set(db.collection(COL.unattributed).doc(String(saleId)), { uid, plan, saleId: String(saleId), orderCents, at: now(), reason: 'partner not active', code: att.code, partnerUid: att.partnerUid });
         return false;
@@ -497,14 +514,15 @@ function mount(app, deps) {
         return false;
       }
       tx.set(comRef, {
-        partnerUid: att.partnerUid, code: att.code, buyerUid: uid, buyerMask: maskEmail(sale.email), buyerEmail: String(sale.email || '').slice(0, 200), plan, cycle, kind: recurring ? 'renewal' : 'first',
-        orderCents, commissionCents: amount, status: 'approved', at: now(), saleId: String(saleId), subscriptionId: subscriptionId || null,
+        partnerUid: att.partnerUid, code: att.code, buyerUid: uid, buyerMask: maskEmail(sale.email), buyerEmail: String(sale.email || '').slice(0, 200), plan, cycle, kind: 'first',
+        orderCents, commissionCents: amount, status: 'approved', at: now(), saleId: String(saleId),
       });
-      tx.set(pref, { earnedCents: FV.increment(amount), salesCount: FV.increment(1), customers: FV.increment(recurring ? 0 : 1), lastSaleAt: now() }, { merge: true });
+      tx.set(pairRef, { partnerUid: att.partnerUid, traderUid: uid, saleId: String(saleId), at: now(), active: true });
+      tx.set(pref, { earnedCents: FV.increment(amount), salesCount: FV.increment(1), customers: FV.increment(1), lastSaleAt: now() }, { merge: true });
       tx.set(cref, { sales: FV.increment(1), earnedCents: FV.increment(amount) }, { merge: true });
       return true;
     });
-    if (created) console.log(`[partners] +${usd(amount)} to ${att.partnerUid} (${att.code}) for ${plan} sale ${saleId}${recurring ? ' (renewal)' : ''}`);
+    if (created) console.log(`[partners] +${usd(amount)} to ${att.partnerUid} (${att.code}) for ${plan} sale ${saleId}`);
     return created ? { partnerUid: att.partnerUid, amount } : null;
   }
 
@@ -516,10 +534,12 @@ function mount(app, deps) {
       if (!s.exists || s.data().status !== 'approved') return;
       const c = s.data();
       tx.set(comRef, { status: 'reversed', reversedAt: now(), reverseReason: kind || 'refund' }, { merge: true });
-      // A refunded charge stops counting as a sale (and a refunded first charge as a membership).
+      // A refunded purchase stops counting as a sale and as a trader brought.
       tx.set(P(c.partnerUid), { earnedCents: FV.increment(-c.commissionCents), reversedCents: FV.increment(c.commissionCents),
         salesCount: FV.increment(-1), customers: FV.increment(c.kind === 'first' ? -1 : 0) }, { merge: true });
       tx.set(db.collection(COL.codes).doc(c.code), { earnedCents: FV.increment(-c.commissionCents), sales: FV.increment(-1) }, { merge: true });
+      // The refunded purchase no longer counts as "already earned from this trader".
+      if (c.buyerUid) tx.set(db.collection(COL.pairs).doc(c.partnerUid + '__' + c.buyerUid), { active: false, releasedAt: now() }, { merge: true });
     });
   }
 
@@ -578,7 +598,7 @@ function mount(app, deps) {
     });
     // A suspended partner's codes stop working at once (liveCode checks the partner too).
     const first = esc(String(p.name || '').split(' ')[0]);
-    if (d === 'approve') mail(p.email, 'You are an ETW Journal partner', '<p>Hi ' + first + ',</p><p>Your partner application is approved. Open your portal to create your code and link. Traders who use it pay less on every plan (Essential $5, Pro $12, Ultra $33 a month, with the same saving on quarterly and yearly), and you earn $1.50, $3 or $6 on every paid charge, renewals included.</p><p><a href="' + PORTAL() + '">Open the partner portal</a></p>');
+    if (d === 'approve') mail(p.email, 'You are an ETW Journal partner', '<p>Hi ' + first + ',</p><p>Your partner application is approved. Open your portal to create your code and link. Traders who use it get their purchase at the partner price (for a month: Essential $5, Pro $12, Ultra $33; the same monthly saving for 3 or 12 months). This is a one-time payment that does not renew. You earn $1.50, $3 or $6 on the first paid purchase of every trader you bring.</p><p><a href="' + PORTAL() + '">Open the partner portal</a></p>');
     if (d === 'reject') mail(p.email, 'Your ETW partner application', '<p>Hi ' + first + ',</p><p>Thank you for applying to the ETW Journal partner program. We are not able to approve your application right now.' + (note ? '</p><p>' + esc(note) : '') + '</p><p>You are welcome to apply again later from the partner portal.</p>');
     if (d === 'suspend') mail(p.email, 'Your ETW partner account is suspended', '<p>Hi ' + first + ',</p><p>Your partner account and codes are paused.' + (note ? ' ' + esc(note) : '') + ' Reply to this email if you have questions.</p>');
     res.json({ ok: true, status: to });
@@ -603,7 +623,7 @@ function mount(app, deps) {
       tx.set(cref, { status: to, decidedAt: now(), decidedBy: req.adminBy || 'admin', note }, { merge: true });
     });
     const ps = await P(c.uid).get(), p = ps.exists ? ps.data() : {};
-    if (d === 'approve') mail(p.email, 'Your partner code ' + code + ' is live', '<p>Your code <b>' + esc(code) + '</b> is approved and works on the ETW Journal payment page from now on.</p><p>Your link: <a href="' + APP + '/payment.html?code=' + encodeURIComponent(code) + '">' + APP.replace(/^https:\/\//, '') + '/payment.html?code=' + esc(code) + '</a></p>');
+    if (d === 'approve') mail(p.email, 'Your partner code ' + code + ' is live', '<p>Your code <b>' + esc(code) + '</b> is approved and works on the ETW Journal payment page from now on.</p><p>Your link: <a href="' + APP + '/payment?code=' + encodeURIComponent(code) + '">' + APP.replace(/^https:\/\//, '') + '/payment?code=' + esc(code) + '</a></p>');
     if (d === 'reject') mail(p.email, 'Your partner code ' + code + ' was not approved', '<p>The code <b>' + esc(code) + '</b> was not approved.' + (note ? ' ' + esc(note) : '') + ' You can submit another one from your partner portal.</p>');
     res.json({ ok: true, status: to });
   }));
