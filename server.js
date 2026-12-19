@@ -1362,6 +1362,8 @@ app.post('/api/ai/transcribe', aiLimiter, requireAuth, requireUltra, async (req,
 
 // ── ETW AI market pulse: live news, TradingView technicals, trader sentiment ──
 require('./src/marketPulse').mount(app, { requireAuth, requireSub, limiter: marketLimiter });
+// Partner program: portal, coupon checks at checkout, commissions, withdrawals, admin.
+const partners = require('./src/partners').mount(app, { db, admin, requireAuth, requireAdmin, email, rl });
 
 // ── AI connectors (MCP): let Claude, ChatGPT, Cursor… read the trader's journal (see src/mcp.js) ──
 // Endpoint: POST /mcp/<connector key>  (or POST /mcp with "Authorization: Bearer <key>").
@@ -2653,6 +2655,8 @@ async function settleGumroadSale(saleId, ping) {
     await ref.set({ status: 'REFUNDED', reason: kind, refundedAt: Date.now(), revoked: backsAccess }, { merge: true });
     await referralOnRefund(granted.uid, saleId)
       .catch((e) => console.error('[referral] clawback for sale', saleId + ':', e.message));
+    await partners.onRefund(saleId, kind)
+      .catch((e) => console.error('[partners] reversal for sale', saleId + ':', e.message));
     return { ok: true, revoked: backsAccess };
   }
 
@@ -2801,6 +2805,9 @@ async function settleGumroadSale(saleId, ping) {
   // Referral reward for whoever referred this buyer (verified sale only).
   await referralOnPaidSale({ uid, plan, cycle, saleId, saleEmail: sale.email || '' })
     .catch((e) => console.error('[referral] reward for sale', saleId + ':', e.message));
+  // Partner commission: only partner-price products, only with a code checked at checkout.
+  await partners.onPaidSale({ uid, saleId, subscriptionId, recurring, sale })
+    .catch((e) => console.error('[partners] commission for sale', saleId + ':', e.message));
   return { ok: true, uid, plan, cycle, expiresAt };
 }
 
