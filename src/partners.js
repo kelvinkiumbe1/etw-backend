@@ -310,6 +310,20 @@ function mount(app, deps) {
   });
 
   // ── partner: who am I ─────────────────────────────────────────────────────
+  // Live updates for the portal: a cheap fingerprint of everything that changes without the partner
+  // doing anything (commissions, withdrawals, verification, codes, account status). Two or three reads;
+  // the portal reloads /api/partner/me only when the fingerprint changes.
+  app.get('/api/partner/pulse', lim.read, requireAuth, send(async (req, res) => {
+    const [ps, ks] = await Promise.all([P(req.uid).get(), db.collection(COL.kyc).doc(req.uid).get()]);
+    if (!ps.exists) return res.json({ sig: 'none' });
+    const p = ps.data(), k = ks.exists ? ks.data() : {};
+    let w = '';
+    if (p.openWithdrawal) { const ws = await db.collection(COL.withdrawals).doc(String(p.openWithdrawal)).get(); if (ws.exists) w = ws.data().status || ''; }
+    const parts = [p.status, p.earnedCents, p.lockedCents, p.paidCents, p.reversedCents, p.salesCount, p.openWithdrawal, w, p.defaultCode, p.updatedAt, p.decidedAt, p.codesAt,
+      k.status, k.updatedAt, k.decidedAt];
+    res.set('Cache-Control', 'no-store');
+    res.json({ sig: crypto.createHash('sha1').update(JSON.stringify(parts)).digest('hex').slice(0, 16) });
+  }));
   app.get('/api/partner/me', lim.read, requireAuth, send(async (req, res) => {
     const v = await partnerView(req.uid);
     res.json(Object.assign(v, { config: config(), account: { email: req.token.email || '', name: req.token.name || '', emailVerified: !!req.token.email_verified } }));
@@ -814,6 +828,7 @@ function mount(app, deps) {
       const ok = { approve: ['pending'], reject: ['pending'], disable: ['active'], enable: ['disabled'] }[d];
       if (!ok.includes(c.status)) throw httpErr(409, 'This code is ' + c.status + '.');
       tx.set(cref, { status: to, decidedAt: now(), decidedBy: req.adminBy || 'admin', note }, { merge: true });
+      tx.set(P(c.uid), { codesAt: now() }, { merge: true });   // lets the portal's live check notice the change
     });
     const ps = await P(c.uid).get(), p = ps.exists ? ps.data() : {};
     if (d === 'approve') mail(p.email, 'Your partner code ' + code + ' is live', '<p>Your code <b>' + esc(code) + '</b> is approved and works on the ETW Journal payment page from now on.</p><p>Your link: <a href="' + APP + '/payment?code=' + encodeURIComponent(code) + '" style="color:#57319b">' + APP.replace(/^https:\/\//, '') + '/payment?code=' + esc(code) + '</a></p>', { title: 'Your code is approved' });
