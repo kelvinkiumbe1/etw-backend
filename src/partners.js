@@ -83,6 +83,12 @@ const MAX_CUSTOM_CODES = 3;
 const MAX_METHODS = 5;
 const RESERVED = /^(ETW|ETWIZ|ETWJOURNAL|ADMIN|STAFF|SUPPORT|OFFICIAL|FREE|TEST|GUMROAD|REFUND)/;
 const ADMIN_EMAIL = () => String(process.env.PARTNER_ADMIN_EMAIL || 'supportetwjournal@gmail.com').trim();
+// New applications also alert these people (comma-separated in PARTNER_APPLICATION_EMAILS to change it).
+// Each address gets its own copy, so no one sees who else was told.
+const APPLICATION_ALERT_EMAILS = () => {
+  const extra = String(process.env.PARTNER_APPLICATION_EMAILS || 'omondivincent8310@gmail.com').split(',');
+  return [...new Set([ADMIN_EMAIL()].concat(extra).map((e) => e.trim().toLowerCase()).filter((e) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e)))];
+};
 const PORTAL = () => String(process.env.PARTNER_PORTAL_URL || 'https://etwiz.space/partners').trim();
 const APP = 'https://etwiz.space';
 
@@ -336,7 +342,7 @@ function mount(app, deps) {
       tx.set(ref, doc, { merge: true });
       return doc;
     });
-    mail(ADMIN_EMAIL(), 'New partner application: ' + name, '<p><b>' + esc(name) + '</b> (' + esc(out.email) + ', ' + esc(country) + ') applied to the ETW partner program.</p><p>Promotes via: '
+    for (const to of APPLICATION_ALERT_EMAILS()) mail(to, 'New partner application: ' + name, '<p><b>' + esc(name) + '</b> (' + esc(out.email) + ', ' + esc(country) + ') applied to the ETW partner program.</p><p>Promotes via: '
       + esc(channels.join(', ')) + '<br>Audience: ' + esc(audience) + '</p>', { title: 'New partner application', admin: true });
     mail(out.email, 'We received your ETW partner application', '<p>Hi ' + esc(name.split(' ')[0]) + ',</p><p>Thanks for applying to the ETW Journal partner program. We review every application by hand and will email you as soon as it is decided. You can follow its status in your partner portal.</p>', { title: 'Application received' });
     res.json(await partnerView(req.uid));
