@@ -41,6 +41,11 @@ const COL = {
   withdrawals: 'partnerWithdrawals',
   unattributed: 'partnerUnattributed',
   counters: 'partnerCounters',
+  kyc: 'partnerKyc',                // {uid}: identity verification (KYC) details and status
+  kycFiles: 'partnerKycFiles',      // {uid}__{front|back|selfie}: ID photos, admin-only
+  materials: 'partnerMaterials',    // marketing materials the owner adds
+  materialFiles: 'partnerMaterialFiles',
+  settings: 'partnerSettings',      // materials: { hidden: [default ids] }
 };
 
 // The partner-price Gumroad products: ONE-TIME purchases (not memberships), one
@@ -125,6 +130,64 @@ function codeProblem(c) {
   if (RESERVED.test(c)) return 'That code is reserved. Pick another one.';
   return '';
 }
+const EMAIL_LOGO = process.env.BRAND_LOGO_URL || 'https://etwjournal.space/assets/etw-logo-email-v4.png';
+const EC = { bar: '#1c0d35', page: '#f7f7f9', card: '#ffffff', line: '#e6e4ec', ink: '#15151a', text: '#3a3742', muted: '#6b6875', accent: '#57319b', mark: '#9060f3' };
+const EFONT = "Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif";
+const EHEAD = "Outfit,Inter,-apple-system,'Segoe UI',Roboto,Arial,sans-serif";
+function emailShell(title, body, cta, footer) {
+  const b = String(body).replace(/<p>/g, '<p style="margin:0 0 12px;font-size:15px;line-height:1.6;color:' + EC.text + '">');
+  return '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light only"><meta name="supported-color-schemes" content="light"><title>' + esc(title) + '</title></head>'
+    + '<body style="margin:0;padding:0;background:' + EC.page + ';-webkit-text-size-adjust:100%">'
+    + '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:' + EC.page + '"><tr><td align="center" style="padding:20px 10px">'
+    + '<table role="presentation" width="600" cellpadding="0" cellspacing="0" style="width:100%;max-width:600px;background:' + EC.card + ';border:1px solid ' + EC.line + ';border-radius:12px;overflow:hidden;font-family:' + EFONT + ';color:' + EC.ink + '">'
+    + '<tr><td style="background:' + EC.bar + ';padding:14px 18px"><table role="presentation" cellpadding="0" cellspacing="0"><tr>'
+    + '<td valign="middle" style="padding-right:10px"><img src="' + EMAIL_LOGO + '" width="34" height="34" alt="" style="display:block;border:0;border-radius:9px"></td>'
+    + '<td valign="middle" style="font-family:' + EHEAD + ';font-size:18px;font-weight:900;letter-spacing:.5px;color:#ffffff;white-space:nowrap">ETW <span style="color:' + EC.mark + '">JOURNAL</span> <span style="font-weight:600;color:#bfb4dc;letter-spacing:0">Partners</span></td></tr></table></td></tr>'
+    + '<tr><td style="padding:22px 22px 6px"><div style="font-family:' + EHEAD + ';font-size:21px;font-weight:800;color:' + EC.ink + ';margin:0 0 14px">' + esc(title) + '</div>' + b + '</td></tr>'
+    + (cta ? '<tr><td style="padding:6px 22px 24px"><a href="' + esc(cta.url) + '" style="display:inline-block;background:' + EC.accent + ';color:#ffffff;text-decoration:none;font-weight:700;font-size:15px;padding:12px 24px;border-radius:8px">' + esc(cta.label) + '</a></td></tr>' : '')
+    + '<tr><td style="padding:14px 22px 20px;border-top:1px solid ' + EC.line + ';font-size:12px;line-height:1.6;color:' + EC.muted + '">' + esc(footer) + ' Questions: <a href="mailto:support@etwjournal.com" style="color:' + EC.muted + '">support@etwjournal.com</a></td></tr>'
+    + '</table></td></tr></table></body></html>';
+}
+
+// ── KYC (identity verification) ──
+const KYC_ID_TYPES = { national_id: 'National ID card', passport: 'Passport', drivers_licence: 'Driving licence', alien_id: 'Alien or residence ID' };
+const KYC_KINDS = ['front', 'back', 'selfie'];
+const MAX_IMG_B64 = 900000;   // per photo, base64 chars (~660 KB): one photo per request stays under the 1 MB body limit
+function imageData(v) {
+  const m = String(v || '').match(/^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/);
+  if (!m) throw httpErr(400, 'Upload a JPG, PNG or WebP image.');
+  if (m[2].length > MAX_IMG_B64) throw httpErr(413, 'That image is too large. Please choose a smaller one.');
+  // The bytes must really be the declared image type, not just labelled as one.
+  const head = Buffer.from(m[2].slice(0, 24), 'base64');
+  const ok = m[1] === 'image/jpeg' ? head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff
+    : m[1] === 'image/png' ? head.slice(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+    : head.slice(0, 4).toString('latin1') === 'RIFF' && head.slice(8, 12).toString('latin1') === 'WEBP';
+  if (!ok || m[2].length < 32) throw httpErr(400, 'That file is not a readable JPG, PNG or WebP image.');
+  return { mime: m[1], data: m[2] };
+}
+const nameWords = (s) => String(s || '').toLowerCase().normalize('NFKD').replace(/[^a-z ]+/g, ' ').split(/\s+/).filter((w) => w.length > 1);
+// Does a payout account name belong to the verified person? At least two shared name words (or all of a one-word name).
+function namesMatch(a, b) {
+  const A = new Set(nameWords(a)), B = nameWords(b); if (!A.size || !B.length) return false;
+  const shared = B.filter((w) => A.has(w)).length; return shared >= Math.min(2, A.size, B.length);
+}
+
+// ── Marketing materials: built-in ones (the owner can hide them) ──
+const DEFAULT_MATERIALS = [
+  { id: 'd-post-whatsapp', kind: 'post', title: 'WhatsApp or Telegram', text: 'I log every trade in ETW Journal. It syncs MT5, cTrader and prop-firm accounts automatically, and the reports show exactly where my edge is and where I leak money.\n\nUse my code {CODE} and your first month is cheaper:\n{LINK}' },
+  { id: 'd-post-x', kind: 'post', title: 'X (Twitter)', text: 'The day I started journaling every trade properly, my results started making sense.\n\nI use ETW Journal: auto-sync from MT5, P&L calendar, playbooks and an AI coach.\n\nCode {CODE} gets you a lower price:\n{LINK}' },
+  { id: 'd-post-ig', kind: 'post', title: 'Instagram or TikTok caption', text: 'How I review my trading week in 10 minutes 📓\nETW Journal pulls my trades in automatically and shows my win rate, R and mistakes by setup.\nCode {CODE} for a cheaper first month. Link: {LINK}\n#forex #daytrading #propfirm #tradingjournal' },
+  { id: 'd-post-yt', kind: 'post', title: 'YouTube description', text: "ETW Journal, the trading journal I use in this video: {LINK}\nUse code {CODE} at checkout for the partner price.\n(I'm an ETW partner and earn a commission when you subscribe.)" },
+  { id: 'd-img-hero', kind: 'image', title: 'Journal and AI coach overview', src: '/assets/partners/etw-hero-v3-1600.webp' },
+  { id: 'd-img-dash', kind: 'image', title: 'Dashboard, dark', src: '/assets/partners/etw-dash-dark-v4.webp' },
+  { id: 'd-img-cal', kind: 'image', title: 'P&L calendar, square post', src: '/assets/partners/etw-share-calendar-dark.webp', fit: true },
+  { id: 'd-img-prop', kind: 'image', title: 'Prop firm tracking', src: '/assets/partners/etw-prop-dash.webp' },
+  { id: 'd-img-replay', kind: 'image', title: 'Trade Replay', src: '/assets/partners/etw-replay-chart-v3.webp' },
+  { id: 'd-img-ai', kind: 'image', title: 'ETW AI coach', src: '/assets/partners/etw-ai-chat-coach.webp', fit: true },
+];
+
+// Document ids from URLs: plain characters only, so a path can never reach another collection.
+const safeId = (v) => { const id = String(v || ''); if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) throw httpErr(404, 'Not found.'); return id; };
 function httpErr(status, msg, code) { const e = new Error(msg); e.status = status; if (code) e.code = code; return e; }
 
 function mount(app, deps) {
@@ -141,11 +204,16 @@ function mount(app, deps) {
     if (st >= 500) console.error('[partners]', req.method, req.path, e.message);
     res.status(st).json({ error: st >= 500 ? 'Something went wrong. Please try again.' : e.message, code: e.code || undefined });
   });
-  const mail = (to, subject, body) => {
+  // Emails share the look of the journal review emails: purple bar with the ETW
+  // logo, a white heading strip, the message, one button, a quiet footer.
+  // opts: { title, cta: { label, url } | false, admin: true (button to the admin page) }
+  const mail = (to, subject, body, opts) => {
     if (!to || !email || !email.configured || !email.configured()) return;
-    const html = '<div style="font-family:Inter,Arial,sans-serif;font-size:14px;line-height:1.6;color:#1a1530;max-width:560px">'
-      + body + '<p style="color:#6b6580;font-size:12px;margin-top:24px">ETW Journal Partners · <a href="' + PORTAL() + '">' + PORTAL().replace(/^https:\/\//, '') + '</a></p></div>';
-    email.sendEmail({ to, subject, html }).catch((e) => console.warn('[partners] mail:', e.message));
+    opts = opts || {};
+    const cta = opts.cta === false ? null : (opts.cta || (opts.admin ? { label: 'Open the partner admin page', url: APP + '/partners-admin' } : { label: 'Open the partner portal', url: PORTAL() }));
+    const html = emailShell(opts.title || subject, body, cta, opts.admin ? 'Sent to the ETW Journal partner program admin.' : 'You get this because you have an ETW Journal partner account.');
+    const text = (opts.title || subject) + '\n\n' + String(body).replace(/<br\s*\/?>/g, '\n').replace(/<\/p>/g, '\n\n').replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').replace(/&#39;/g, "'").replace(/&quot;/g, '"').replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim() + (cta ? '\n\n' + cta.label + ': ' + cta.url : '');
+    email.sendEmail({ to, subject, html, text }).catch((e) => console.warn('[partners] mail:', e.message));
   };
   const P = (uid) => db.collection(COL.partners).doc(uid);
 
@@ -196,7 +264,33 @@ function mount(app, deps) {
       commissions: commissions.slice(0, 500),
       thisMonthCents,
       withdrawals: docs(wds).sort(byAtDesc).map(publicWithdrawal),
+      kyc: await kycView(uid),
+      materials: await materialsList(false),
     };
+  }
+  // ── KYC read model ────────────────────────────────────────────────────────
+  const KYC = (uid) => db.collection(COL.kyc).doc(uid);
+  const KF = (uid, kind) => db.collection(COL.kycFiles).doc(uid + '__' + kind);
+  function publicKyc(k) {
+    if (!k) return { status: 'none', files: {} };
+    return { status: k.status || 'draft', legalName: k.legalName || '', dob: k.dob || '', country: k.country || '', idType: k.idType || '',
+      idLast4: String(k.idNumber || '').slice(-4), submittedAt: k.submittedAt || null, decidedAt: k.decidedAt || null,
+      note: k.status === 'rejected' ? (k.note || '') : '', files: k.files || {} };
+  }
+  async function kycView(uid) { const s = await KYC(uid).get(); return publicKyc(s.exists ? s.data() : null); }
+  // ── materials read model ──────────────────────────────────────────────────
+  async function materialsList(forAdmin) {
+    const [ms, st] = await Promise.all([
+      db.collection(COL.materials).limit(200).get(),
+      db.collection(COL.settings).doc('materials').get(),
+    ]);
+    const hidden = new Set((st.exists && st.data().hidden) || []);
+    const custom = docs(ms).sort(byAtDesc).map((m) => ({ id: m.id, kind: m.kind, title: m.title, text: m.text || '', fit: !!m.fit, custom: true,
+      url: m.kind === 'image' ? '/partner-materials/' + encodeURIComponent(m.id) + '?v=' + (m.createdAt || 0) : '', createdAt: m.createdAt || 0 }));
+    const defaults = DEFAULT_MATERIALS.map((m) => ({ id: m.id, kind: m.kind, title: m.title, text: m.text || '', fit: !!m.fit, custom: false,
+      url: m.src ? APP + m.src : '', hidden: hidden.has(m.id) }));
+    const all = custom.concat(defaults);
+    return forAdmin ? all : all.filter((m) => !m.hidden);
   }
   function publicWithdrawal(w) {
     return { id: w.id, ref: w.ref, amountCents: w.amountCents, status: w.status, method: publicMethod(w.method), requestedAt: w.requestedAt,
@@ -243,8 +337,8 @@ function mount(app, deps) {
       return doc;
     });
     mail(ADMIN_EMAIL(), 'New partner application: ' + name, '<p><b>' + esc(name) + '</b> (' + esc(out.email) + ', ' + esc(country) + ') applied to the ETW partner program.</p><p>Promotes via: '
-      + esc(channels.join(', ')) + '<br>Audience: ' + esc(audience) + '</p><p><a href="' + APP + '/partners-admin">Review it in the partner admin</a></p>');
-    mail(out.email, 'We received your ETW partner application', '<p>Hi ' + esc(name.split(' ')[0]) + ',</p><p>Thanks for applying to the ETW Journal partner program. We review every application by hand and will email you once it is decided. You can follow its status in your partner portal.</p><p><a href="' + PORTAL() + '">Open the partner portal</a></p>');
+      + esc(channels.join(', ')) + '<br>Audience: ' + esc(audience) + '</p>', { title: 'New partner application', admin: true });
+    mail(out.email, 'We received your ETW partner application', '<p>Hi ' + esc(name.split(' ')[0]) + ',</p><p>Thanks for applying to the ETW Journal partner program. We review every application by hand and will email you as soon as it is decided. You can follow its status in your partner portal.</p>', { title: 'Application received' });
     res.json(await partnerView(req.uid));
   }));
 
@@ -314,7 +408,8 @@ function mount(app, deps) {
       }
       tx.set(cref, { uid: req.uid, kind: 'custom', status: 'pending', createdAt: now(), decidedAt: null, note: '', checkouts: 0, sales: 0, earnedCents: 0 });
     });
-    mail(ADMIN_EMAIL(), 'Partner code to review: ' + code, '<p><b>' + esc(p.name) + '</b> (' + esc(p.email) + ') asked for the code <b>' + esc(code) + '</b>.</p><p><a href="' + APP + '/partners-admin">Approve or reject it</a></p>');
+    mail(ADMIN_EMAIL(), 'Partner code to review: ' + code, '<p><b>' + esc(p.name) + '</b> (' + esc(p.email) + ') asked for the code <b>' + esc(code) + '</b>.</p>', { title: 'A partner code needs your review', admin: true });
+    mail(p.email, 'Your partner code ' + code + ' was sent for review', '<p>We received your request for the code <b>' + esc(code) + '</b>. It starts working once it is approved, and we will email you either way.</p>', { title: 'Code sent for review' });
     res.json(await partnerView(req.uid));
   }));
 
@@ -361,7 +456,7 @@ function mount(app, deps) {
     });
     // A new payout destination is the one change an account thief would make.
     mail(p.email, 'A withdrawal method was added to your ETW partner account', '<p>A ' + (m.type === 'usdt' ? 'USDT (' + m.network + ') wallet ending ' + esc(m.address.slice(-6)) : esc(m.bank) + ' account ending ' + esc(m.accountNumber.slice(-4)))
-      + ' was added to your partner account.</p><p>If this was not you, change your password and reply to this email right away.</p>');
+      + ' was added to your partner account.</p><p>If this was not you, change your password right away and email support@etwjournal.com.</p>', { title: 'New withdrawal method added' });
     res.json(await partnerView(req.uid));
   }));
   app.post('/api/partner/methods/:id/remove', lim.write, requireAuth, send(async (req, res) => {
@@ -379,6 +474,9 @@ function mount(app, deps) {
   // ── partner: withdrawals ──────────────────────────────────────────────────
   app.post('/api/partner/withdrawals', lim.write, requireAuth, send(async (req, res) => {
     needVerified(req);
+    // Money leaves only to a partner whose identity was checked and approved.
+    const kycSnap = await KYC(req.uid).get();
+    if (!kycSnap.exists || kycSnap.data().status !== 'approved') throw httpErr(403, 'Verify your identity before withdrawing. Open Verification in your partner portal.', 'kyc_required');
     const b = req.body || {}, ref = P(req.uid);
     const amountCents = Math.round(Number(b.amountCents));
     if (!Number.isFinite(amountCents) || amountCents < MIN_WITHDRAW_CENTS) throw httpErr(400, 'The minimum withdrawal is ' + usd(MIN_WITHDRAW_CENTS) + '.');
@@ -404,7 +502,9 @@ function mount(app, deps) {
       tx.set(ref, { lockedCents: FV.increment(amountCents), openWithdrawal: wref.id, updatedAt: now() }, { merge: true });
     });
     mail(ADMIN_EMAIL(), 'Partner withdrawal request ' + w.ref + ': ' + usd(amountCents), '<p><b>' + esc(p.name) + '</b> (' + esc(p.email) + ') asked to withdraw <b>' + usd(amountCents) + '</b> to their '
-      + (w.method.type === 'usdt' ? 'USDT ' + esc(w.method.network) + ' wallet' : esc(w.method.bank) + ' account') + '.</p><p><a href="' + APP + '/partners-admin">Review it in the partner admin</a></p>');
+      + (w.method.type === 'usdt' ? 'USDT ' + esc(w.method.network) + ' wallet' : esc(w.method.bank) + ' account') + '.</p>', { title: 'Withdrawal request ' + w.ref, admin: true });
+    mail(p.email, 'We received your withdrawal request ' + w.ref, '<p>Your request <b>' + w.ref + '</b> to withdraw <b>' + usd(amountCents) + '</b> to your '
+      + (w.method.type === 'usdt' ? 'USDT ' + esc(w.method.network) + ' wallet ending ' + esc(String(w.method.address).slice(-6)) : esc(w.method.bank) + ' account ending ' + esc(String(w.method.accountNumber).slice(-4))) + ' is waiting for review. We will email you when it is approved and again when the money is sent.</p>', { title: 'Withdrawal request received' });
     res.json(await partnerView(req.uid));
   }));
   app.post('/api/partner/withdrawals/:id/cancel', lim.write, requireAuth, send(async (req, res) => {
@@ -522,17 +622,24 @@ function mount(app, deps) {
       tx.set(cref, { sales: FV.increment(1), earnedCents: FV.increment(amount) }, { merge: true });
       return true;
     });
-    if (created) console.log(`[partners] +${usd(amount)} to ${att.partnerUid} (${att.code}) for ${plan} sale ${saleId}`);
+    if (created) {
+      console.log(`[partners] +${usd(amount)} to ${att.partnerUid} (${att.code}) for ${plan} sale ${saleId}`);
+      P(att.partnerUid).get().then((ps) => {
+        const pe = ps.exists ? ps.data() : null;
+        if (pe) mail(pe.email, 'You earned ' + usd(amount) + ' from a new trader', '<p>A trader just paid for ETW Journal ' + (PRODUCTS[plan] ? plan.charAt(0).toUpperCase() + plan.slice(1) : '') + ' with your code <b>' + esc(att.code) + '</b>.</p><p><b>' + usd(amount) + '</b> was added to your partner balance.</p>', { title: 'New commission: ' + usd(amount) });
+      }).catch(() => {});
+    }
     return created ? { partnerUid: att.partnerUid, amount } : null;
   }
 
   // A sale we granted was refunded or charged back: take its commission back.
   async function onRefund(saleId, kind) {
     const comRef = db.collection(COL.commissions).doc(String(saleId));
+    let rev = null;
     await db.runTransaction(async (tx) => {
       const s = await tx.get(comRef);
       if (!s.exists || s.data().status !== 'approved') return;
-      const c = s.data();
+      const c = s.data(); rev = c;
       tx.set(comRef, { status: 'reversed', reversedAt: now(), reverseReason: kind || 'refund' }, { merge: true });
       // A refunded purchase stops counting as a sale and as a trader brought.
       tx.set(P(c.partnerUid), { earnedCents: FV.increment(-c.commissionCents), reversedCents: FV.increment(c.commissionCents),
@@ -541,7 +648,83 @@ function mount(app, deps) {
       // The refunded purchase no longer counts as "already earned from this trader".
       if (c.buyerUid) tx.set(db.collection(COL.pairs).doc(c.partnerUid + '__' + c.buyerUid), { active: false, releasedAt: now() }, { merge: true });
     });
+    if (rev) {
+      const why = /^admin: /.test(kind || '') ? String(kind).slice(7) : 'The purchase was ' + (/charge/i.test(kind || '') ? 'charged back' : 'refunded') + '.';
+      P(rev.partnerUid).get().then((ps) => {
+        const pe = ps.exists ? ps.data() : null;
+        if (pe) mail(pe.email, 'A commission of ' + usd(rev.commissionCents) + ' was reversed', '<p>The ' + usd(rev.commissionCents) + ' commission from code <b>' + esc(rev.code) + '</b> was taken off your balance. ' + esc(why) + '</p>', { title: 'Commission reversed' });
+      }).catch(() => {});
+    }
   }
+
+  // ── partner: identity verification (KYC) ─────────────────────────────────
+  // Photos go up one at a time (each request stays under the 1 MB body limit),
+  // then the details are submitted. Photos are stored server-side only and are
+  // shown to the admin, never back to any browser except the admin page.
+  const KYC_LABEL = { front: 'the front of your ID', back: 'the back of your ID', selfie: 'a selfie holding your ID' };
+  async function kycPartner(req) {
+    const ps = await P(req.uid).get();
+    if (!ps.exists) throw httpErr(403, 'Apply to the partner program first.');
+    if (ps.data().status === 'suspended') throw httpErr(403, 'Your partner account is suspended.');
+    return ps.data();
+  }
+  app.post('/api/partner/kyc/file', lim.write, requireAuth, send(async (req, res) => {
+    needVerified(req);
+    const b = req.body || {}, kind = String(b.kind || '');
+    if (!KYC_KINDS.includes(kind)) throw httpErr(400, 'Unknown photo.');
+    const img = imageData(b.data);
+    await kycPartner(req);
+    await db.runTransaction(async (tx) => {
+      const ks = await tx.get(KYC(req.uid)); const k = ks.exists ? ks.data() : {};
+      if (k.status === 'pending') throw httpErr(409, 'Your verification is being reviewed. You can change it only if it is not approved.');
+      if (k.status === 'approved') throw httpErr(409, 'Your identity is already verified.');
+      tx.set(KF(req.uid, kind), { uid: req.uid, kind, mime: img.mime, data: img.data, at: now() });
+      tx.set(KYC(req.uid), { uid: req.uid, status: k.status === 'rejected' ? 'rejected' : 'draft', files: Object.assign({}, k.files || {}, { [kind]: now() }), updatedAt: now() }, { merge: true });
+    });
+    res.json({ kyc: await kycView(req.uid) });
+  }));
+  app.post('/api/partner/kyc', lim.write, requireAuth, send(async (req, res) => {
+    needVerified(req);
+    const b = req.body || {};
+    const legalName = str(b.legalName, 100), country = str(b.country, 60), idType = String(b.idType || '');
+    const idNumber = str(b.idNumber, 30).toUpperCase(), dob = String(b.dob || '');
+    if (nameWords(legalName).length < 2) throw httpErr(400, 'Enter your full legal name as it appears on your ID, first and last name.');
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dob) || isNaN(new Date(dob + 'T00:00:00Z'))) throw httpErr(400, 'Enter your date of birth.');
+    const age = (now() - new Date(dob + 'T00:00:00Z').getTime()) / (365.25 * 864e5);
+    if (age < 18 || age > 110) throw httpErr(400, 'You must be at least 18 years old to receive payouts.');
+    if (!country) throw httpErr(400, 'Choose the country that issued your ID.');
+    if (!KYC_ID_TYPES[idType]) throw httpErr(400, 'Choose the type of ID.');
+    if (!/^[A-Z0-9][A-Z0-9 -]{3,29}$/.test(idNumber)) throw httpErr(400, 'Enter the ID number exactly as it appears on the document.');
+    const p = await kycPartner(req);
+    await db.runTransaction(async (tx) => {
+      const ks = await tx.get(KYC(req.uid)); const k = ks.exists ? ks.data() : {};
+      if (k.status === 'pending') throw httpErr(409, 'Your verification is already being reviewed.');
+      if (k.status === 'approved') throw httpErr(409, 'Your identity is already verified.');
+      const f = k.files || {};
+      const missing = ['front'].concat(idType === 'passport' ? [] : ['back'], ['selfie']).filter((x) => !f[x]);
+      if (missing.length) throw httpErr(400, 'Add a photo of ' + missing.map((x) => KYC_LABEL[x]).join(' and ') + '.');
+      tx.set(KYC(req.uid), { uid: req.uid, status: 'pending', legalName, dob, country, idType, idNumber, submittedAt: now(), decidedAt: null, note: '',
+        email: p.email || '', partnerName: p.name || '', updatedAt: now() }, { merge: true });
+    });
+    mail(ADMIN_EMAIL(), 'Identity verification to review: ' + legalName, '<p><b>' + esc(p.name) + '</b> (' + esc(p.email) + ') sent their ID for verification: ' + esc(KYC_ID_TYPES[idType]) + ', ' + esc(country) + '.</p>', { title: 'Identity verification to review', admin: true });
+    mail(p.email, 'We received your identity verification', '<p>Thanks. We check every verification by hand and will email you once it is approved. You can withdraw as soon as it is.</p>', { title: 'Verification received' });
+    res.json({ kyc: await kycView(req.uid) });
+  }));
+
+  // ── marketing images (public: they are made to be shared) ───────────────
+  // Served outside /api so they load in a plain <img> even if App Check enforcement is turned on.
+  const lim_img = rl(60 * 1000, 300, 'Too many requests, please slow down.');
+  app.get('/partner-materials/:id', lim_img, send(async (req, res) => {
+    const id = safeId(req.params.id);
+    const [ms, fs] = await Promise.all([db.collection(COL.materials).doc(id).get(), db.collection(COL.materialFiles).doc(id).get()]);
+    if (!ms.exists || !fs.exists || ms.data().kind !== 'image') throw httpErr(404, 'Not found.');
+    const f = fs.data();
+    res.set('Content-Type', f.mime || 'image/jpeg');
+    res.set('Cache-Control', 'public, max-age=86400');
+    res.set('X-Content-Type-Options', 'nosniff');
+    res.set('Content-Disposition', 'inline; filename="etw-' + id.replace(/[^a-z0-9-]/gi, '') + '.' + String(f.mime || 'image/jpeg').split('/')[1] + '"');
+    res.send(Buffer.from(f.data, 'base64'));
+  }));
 
   // ══ ADMIN ══════════════════════════════════════════════════════════════════
   app.get('/api/admin/partners/overview', lim.admin, requireAdmin, send(async (req, res) => {
@@ -552,7 +735,8 @@ function mount(app, deps) {
       db.collection(COL.commissions).orderBy('at', 'desc').limit(400).get(),
       db.collection(COL.unattributed).orderBy('at', 'desc').limit(100).get(),
     ]);
-    const partners = docs(ps).map((p) => Object.assign(publicPartner(p), { note: p.note || '', adminNotes: p.adminNotes || '' })).sort((a, b) => Number(b.appliedAt || 0) - Number(a.appliedAt || 0));
+    const kycAll = Object.fromEntries(docs(await db.collection(COL.kyc).limit(1000).get()).map((k) => [k.id, k]));
+    const partners = docs(ps).map((p) => Object.assign(publicPartner(p), { note: p.note || '', adminNotes: p.adminNotes || '', kycStatus: (kycAll[p.id] && kycAll[p.id].status) || 'none' })).sort((a, b) => Number(b.appliedAt || 0) - Number(a.appliedAt || 0));
     const names = Object.fromEntries(partners.map((p) => [p.uid, p.name]));
     // Review signals for each open withdrawal (no holdback, so the owner checks these by eye).
     const wlist = docs(ws);
@@ -570,6 +754,8 @@ function mount(app, deps) {
         reversedCount: all.filter((c) => c.status === 'reversed').length, liveCount: live.length,
         distinctBuyers: Object.keys(byBuyer).length, topBuyer: top ? { who: top[0], count: top[1] } : null,
         methodAgeMs: mAge,
+        kycStatus: (kycAll[w.uid] && kycAll[w.uid].status) || 'none', kycName: (kycAll[w.uid] && kycAll[w.uid].legalName) || '',
+        nameMatch: w.method && w.method.type === 'ke_bank' && kycAll[w.uid] ? namesMatch(kycAll[w.uid].legalName, w.method.accountName) : null,
       };
     }));
     res.json({
@@ -598,9 +784,10 @@ function mount(app, deps) {
     });
     // A suspended partner's codes stop working at once (liveCode checks the partner too).
     const first = esc(String(p.name || '').split(' ')[0]);
-    if (d === 'approve') mail(p.email, 'You are an ETW Journal partner', '<p>Hi ' + first + ',</p><p>Your partner application is approved. Open your portal to create your code and link. Traders who use it get their purchase at the partner price (for a month: Essential $5, Pro $12, Ultra $33; the same monthly saving for 3 or 12 months). This is a one-time payment that does not renew. You earn $1.50, $3 or $6 on the first paid purchase of every trader you bring.</p><p><a href="' + PORTAL() + '">Open the partner portal</a></p>');
-    if (d === 'reject') mail(p.email, 'Your ETW partner application', '<p>Hi ' + first + ',</p><p>Thank you for applying to the ETW Journal partner program. We are not able to approve your application right now.' + (note ? '</p><p>' + esc(note) : '') + '</p><p>You are welcome to apply again later from the partner portal.</p>');
-    if (d === 'suspend') mail(p.email, 'Your ETW partner account is suspended', '<p>Hi ' + first + ',</p><p>Your partner account and codes are paused.' + (note ? ' ' + esc(note) : '') + ' Reply to this email if you have questions.</p>');
+    if (d === 'approve') mail(p.email, 'You are an ETW Journal partner', '<p>Hi ' + first + ',</p><p>Your partner application is approved. Open your portal to create your code and link. Traders who use it get their purchase at the partner price (for a month: Essential $5, Pro $12, Ultra $33; the same monthly saving for 3 or 12 months). This is a one-time payment that does not renew. You earn $1.50, $3 or $6 on the first paid purchase of every trader you bring.</p><p>Before your first withdrawal, verify your identity under Verification in the portal.</p>', { title: 'Welcome to the partner program' });
+    if (d === 'reject') mail(p.email, 'Your ETW partner application', '<p>Hi ' + first + ',</p><p>Thank you for applying to the ETW Journal partner program. We are not able to approve your application right now.' + (note ? '</p><p>' + esc(note) : '') + '</p><p>You are welcome to apply again later from the partner portal.</p>', { title: 'About your application' });
+    if (d === 'suspend') mail(p.email, 'Your ETW partner account is suspended', '<p>Hi ' + first + ',</p><p>Your partner account and codes are paused.' + (note ? ' ' + esc(note) : '') + '</p><p>If you think this is a mistake, email support@etwjournal.com.</p>', { title: 'Partner account suspended', cta: false });
+    if (d === 'reinstate') mail(p.email, 'Your ETW partner account is active again', '<p>Hi ' + first + ',</p><p>Your partner account and codes are working again.</p>', { title: 'Partner account reinstated' });
     res.json({ ok: true, status: to });
   }));
 
@@ -623,8 +810,10 @@ function mount(app, deps) {
       tx.set(cref, { status: to, decidedAt: now(), decidedBy: req.adminBy || 'admin', note }, { merge: true });
     });
     const ps = await P(c.uid).get(), p = ps.exists ? ps.data() : {};
-    if (d === 'approve') mail(p.email, 'Your partner code ' + code + ' is live', '<p>Your code <b>' + esc(code) + '</b> is approved and works on the ETW Journal payment page from now on.</p><p>Your link: <a href="' + APP + '/payment?code=' + encodeURIComponent(code) + '">' + APP.replace(/^https:\/\//, '') + '/payment?code=' + esc(code) + '</a></p>');
-    if (d === 'reject') mail(p.email, 'Your partner code ' + code + ' was not approved', '<p>The code <b>' + esc(code) + '</b> was not approved.' + (note ? ' ' + esc(note) : '') + ' You can submit another one from your partner portal.</p>');
+    if (d === 'approve') mail(p.email, 'Your partner code ' + code + ' is live', '<p>Your code <b>' + esc(code) + '</b> is approved and works on the ETW Journal payment page from now on.</p><p>Your link: <a href="' + APP + '/payment?code=' + encodeURIComponent(code) + '" style="color:#57319b">' + APP.replace(/^https:\/\//, '') + '/payment?code=' + esc(code) + '</a></p>', { title: 'Your code is approved' });
+    if (d === 'reject') mail(p.email, 'Your partner code ' + code + ' was not approved', '<p>The code <b>' + esc(code) + '</b> was not approved.' + (note ? ' ' + esc(note) : '') + '</p><p>You can submit another one from your partner portal.</p>', { title: 'Code not approved' });
+    if (d === 'disable') mail(p.email, 'Your partner code ' + code + ' was turned off', '<p>The code <b>' + esc(code) + '</b> no longer works at checkout.' + (note ? ' ' + esc(note) : '') + '</p><p>Your other codes are not affected.</p>', { title: 'Code turned off' });
+    if (d === 'enable') mail(p.email, 'Your partner code ' + code + ' works again', '<p>The code <b>' + esc(code) + '</b> works at checkout again.</p>', { title: 'Code turned back on' });
     res.json({ ok: true, status: to });
   }));
 
@@ -636,6 +825,10 @@ function mount(app, deps) {
     await db.runTransaction(async (tx) => {
       const s = await tx.get(wref); if (!s.exists) throw httpErr(404, 'Withdrawal not found.');
       w = s.data(); const pref = P(w.uid);
+      if (d === 'approve' || d === 'paid') {
+        const ks = await tx.get(KYC(w.uid));
+        if (!ks.exists || ks.data().status !== 'approved') throw httpErr(409, 'This partner\'s identity is not verified. Approve their verification first, or reject this withdrawal.');
+      }
       if (d === 'approve') {
         if (w.status !== 'requested') throw httpErr(409, 'This withdrawal is ' + w.status + '.');
         tx.set(wref, { status: 'approved', approvedAt: now(), approvedBy: req.adminBy || 'admin', note }, { merge: true });
@@ -652,11 +845,11 @@ function mount(app, deps) {
       } else throw httpErr(400, 'Unknown decision.');
     });
     const msg = {
-      approve: ['Withdrawal ' + w.ref + ' approved', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> is approved and the funds are on their way.</p>'],
-      paid: ['Withdrawal ' + w.ref + ' paid', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> has been sent.</p><p>Reference: <b>' + esc(reference) + '</b></p>'],
-      reject: ['Withdrawal ' + w.ref + ' was not approved', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> was not approved: ' + esc(note) + '</p><p>The amount is back in your available balance.</p>'],
+      approve: ['Withdrawal ' + w.ref + ' approved', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> is approved. We are sending the funds now and will email you the transaction reference once they are sent.</p>', 'Withdrawal approved'],
+      paid: ['Withdrawal ' + w.ref + ' paid', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> has been sent.</p><p>Reference: <b>' + esc(reference) + '</b></p><p>Bank transfers can take a little time to show in your account. USDT arrives once the network confirms it.</p>', 'Withdrawal paid'],
+      reject: ['Withdrawal ' + w.ref + ' was not approved', '<p>Your withdrawal <b>' + w.ref + '</b> of <b>' + usd(w.amountCents) + '</b> was not approved: ' + esc(note) + '</p><p>The amount is back in your available balance.</p>', 'Withdrawal not approved'],
     }[d];
-    if (msg) mail(w.partnerEmail, msg[0], msg[1] + '<p><a href="' + PORTAL() + '">Open the partner portal</a></p>');
+    if (msg) mail(w.partnerEmail, msg[0], msg[1], { title: msg[2] });
     res.json({ ok: true });
   }));
 
@@ -665,6 +858,88 @@ function mount(app, deps) {
     if (!note) throw httpErr(400, 'Add a reason.');
     await onRefund(String(req.params.id || ''), 'admin: ' + note);
     res.json({ ok: true });
+  }));
+
+  // ── admin: identity verification ─────────────────────────────────────────
+  app.get('/api/admin/partners/kyc', lim.admin, requireAdmin, send(async (req, res) => {
+    const [ks, ps] = await Promise.all([db.collection(COL.kyc).limit(1000).get(), db.collection(COL.partners).limit(1000).get()]);
+    const partners = Object.fromEntries(docs(ps).map((p) => [p.id, p]));
+    const items = docs(ks).filter((k) => k.status && k.status !== 'draft').map((k) => {
+      const p = partners[k.id] || {};
+      const methods = (p.methods || []).map((m) => ({ label: m.type === 'usdt' ? 'USDT ' + m.network + ' wallet' : m.bank + ' account (' + m.accountName + ')',
+        match: m.type === 'usdt' ? null : namesMatch(k.legalName, m.accountName) }));
+      return { uid: k.id, status: k.status, legalName: k.legalName || '', dob: k.dob || '', country: k.country || '', idType: KYC_ID_TYPES[k.idType] || k.idType || '',
+        idNumber: k.idNumber || '', submittedAt: k.submittedAt || null, decidedAt: k.decidedAt || null, decidedBy: k.decidedBy || '', note: k.note || '', files: k.files || {},
+        partner: p.name || k.partnerName || '', email: p.email || k.email || '', partnerStatus: p.status || '', nameMatchesApplication: namesMatch(k.legalName, p.name), methods };
+    }).sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) || Number(b.submittedAt || 0) - Number(a.submittedAt || 0));
+    res.json({ items });
+  }));
+  app.get('/api/admin/partners/kyc/:uid/files', lim.admin, requireAdmin, send(async (req, res) => {
+    const uid = String(req.params.uid || '');
+    const snaps = await Promise.all(KYC_KINDS.map((k) => KF(uid, k).get()));
+    const out = {};
+    snaps.forEach((s, i) => { if (s.exists) out[KYC_KINDS[i]] = 'data:' + (s.data().mime || 'image/jpeg') + ';base64,' + s.data().data; });
+    res.set('Cache-Control', 'no-store');
+    res.json(out);
+  }));
+  app.post('/api/admin/partners/kyc/:uid/decision', lim.admin, requireAdmin, send(async (req, res) => {
+    const uid = String(req.params.uid || ''), d = String((req.body && req.body.decision) || ''), note = str(req.body && req.body.note, 500);
+    if (!['approve', 'reject'].includes(d)) throw httpErr(400, 'Unknown decision.');
+    if (d === 'reject' && !note) throw httpErr(400, 'Write a short reason for the partner, so they know what to fix.');
+    let k = null;
+    await db.runTransaction(async (tx) => {
+      const ks = await tx.get(KYC(uid));
+      if (!ks.exists) throw httpErr(404, 'No verification found.');
+      k = ks.data();
+      if (d === 'approve' && k.status !== 'pending') throw httpErr(409, 'This verification is ' + k.status + '.');
+      if (d === 'reject' && !['pending', 'approved'].includes(k.status)) throw httpErr(409, 'This verification is ' + k.status + '.');
+      tx.set(KYC(uid), { status: d === 'approve' ? 'approved' : 'rejected', decidedAt: now(), decidedBy: req.adminBy || 'admin', note: d === 'reject' ? note : '', updatedAt: now() }, { merge: true });
+    });
+    const ps = await P(uid).get(); const to = (ps.exists && ps.data().email) || k.email;
+    const first = esc(String((ps.exists && ps.data().name) || '').split(' ')[0]);
+    if (d === 'approve') mail(to, 'Your identity is verified', '<p>Hi ' + first + ',</p><p>Your identity verification is approved. You can now request withdrawals from your partner portal.</p>', { title: 'Identity verified' });
+    else mail(to, 'Your identity verification needs another look', '<p>Hi ' + first + ',</p><p>We could not approve your identity verification: ' + esc(note) + '</p><p>Open Verification in your partner portal to fix it and send it again.</p>', { title: 'Verification not approved' });
+    res.json({ ok: true });
+  }));
+
+  // ── admin: marketing materials ───────────────────────────────────────────
+  app.get('/api/admin/partners/materials', lim.admin, requireAdmin, send(async (req, res) => {
+    res.json({ items: await materialsList(true) });
+  }));
+  app.post('/api/admin/partners/materials', lim.admin, requireAdmin, send(async (req, res) => {
+    const b = req.body || {}, kind = String(b.kind || ''), title = str(b.title, 80);
+    if (!['image', 'post'].includes(kind)) throw httpErr(400, 'Choose an image or a post.');
+    if (title.length < 2) throw httpErr(400, 'Give it a short title.');
+    const ref = db.collection(COL.materials).doc();
+    if (kind === 'post') {
+      const text = String(b.text == null ? '' : b.text).replace(/\r/g, '').replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trim().slice(0, 1500);
+      if (text.length < 10) throw httpErr(400, 'Write the post text.');
+      await ref.set({ kind, title, text, createdAt: now(), createdBy: req.adminBy || 'admin' });
+    } else {
+      const img = imageData(b.data);
+      await db.collection(COL.materialFiles).doc(ref.id).set({ mime: img.mime, data: img.data, at: now() });
+      await ref.set({ kind, title, fit: !!b.fit, createdAt: now(), createdBy: req.adminBy || 'admin' });
+    }
+    res.json({ items: await materialsList(true) });
+  }));
+  app.post('/api/admin/partners/materials/:id/remove', lim.admin, requireAdmin, send(async (req, res) => {
+    const id = safeId(req.params.id);
+    if (DEFAULT_MATERIALS.some((m) => m.id === id)) {
+      const st = db.collection(COL.settings).doc('materials'); const cur = await st.get();
+      const hidden = new Set((cur.exists && cur.data().hidden) || []); hidden.add(id);
+      await st.set({ hidden: [...hidden] }, { merge: true });
+    } else {
+      await db.collection(COL.materials).doc(id).delete();
+      await db.collection(COL.materialFiles).doc(id).delete().catch(() => {});
+    }
+    res.json({ items: await materialsList(true) });
+  }));
+  app.post('/api/admin/partners/materials/:id/restore', lim.admin, requireAdmin, send(async (req, res) => {
+    const id = safeId(req.params.id);
+    const st = db.collection(COL.settings).doc('materials'); const cur = await st.get();
+    const hidden = ((cur.exists && cur.data().hidden) || []).filter((x) => x !== id);
+    await st.set({ hidden }, { merge: true });
+    res.json({ items: await materialsList(true) });
   }));
 
   return { onPaidSale, onRefund };
