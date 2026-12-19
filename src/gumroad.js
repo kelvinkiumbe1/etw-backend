@@ -42,6 +42,12 @@ function normalizeKey(v) {
 // Each env var may hold several products, comma-separated; whatever is in it
 // (e.g. the older one-off plan products) keeps matching too, so refunds and the
 // reconcile sweep still recognise sales made before the switch.
+// Partner-price memberships (src/partners.js): one product per plan and period,
+// each unlocking the same plan for its own pinned period.
+const partnerKeys = (plan, cycle) => { try { return require('./partners').productKeysFor(plan, cycle); } catch (e) { return []; } };
+const PARTNER_PRODUCTS = [];
+['essential', 'pro', 'ultra'].forEach((plan) => ['monthly', 'quarterly', 'yearly'].forEach((cycle) =>
+  PARTNER_PRODUCTS.push({ env: 'PARTNER_PRODUCT_' + plan.toUpperCase() + '_' + cycle.toUpperCase(), plan, cycle, builtin: partnerKeys(plan, cycle) })));
 const PRODUCTS = [
   { env: 'GUMROAD_PRODUCT_ULTRA_YEARLY',        plan: 'ultra',     cycle: 'yearly',    builtin: ['woyvhw'] },
   { env: 'GUMROAD_PRODUCT_ULTRA_QUARTERLY',     plan: 'ultra',     cycle: 'quarterly', builtin: ['bjzbo'] },
@@ -52,7 +58,7 @@ const PRODUCTS = [
   { env: 'GUMROAD_PRODUCT_PRO_QUARTERLY',       plan: 'pro',       cycle: 'quarterly', builtin: ['bjooc'] },
   { env: 'GUMROAD_PRODUCT_ESSENTIAL',           plan: 'essential', cycle: null,        builtin: ['lnwmoi'] },
   { env: 'GUMROAD_PRODUCT_PRO',                 plan: 'pro',       cycle: null,        builtin: ['hqreye'] },
-];
+].concat(PARTNER_PRODUCTS);
 // Every product key (permalink or id) that sells this plan/cycle.
 function productKeys(p) {
   return String(process.env[p.env] || '').split(',').map(normalizeKey).filter(Boolean)
@@ -63,7 +69,7 @@ function productKeys(p) {
 // variables are optional extras; the built-in memberships always match.
 function acceptedProducts() {
   const out = {};
-  for (const p of PRODUCTS) out[p.plan + '/' + (p.cycle || 'monthly')] = productKeys(p);
+  for (const p of PRODUCTS) { const k = p.plan + '/' + (p.cycle || 'monthly'); out[k] = (out[k] || []).concat(productKeys(p)); }
   return out;
 }
 
