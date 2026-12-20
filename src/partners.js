@@ -566,6 +566,23 @@ function mount(app, deps) {
     valid: true, code, partner: p.brand || String(p.name || '').split(' ')[0] || 'an ETW partner',
     plans: planTable(false),
   });
+  // Public code check for the pricing section of etwjournal.space: is the code live, and what are
+  // the partner prices. Nothing about the partner is returned. Buying still happens on etwiz.space,
+  // signed in, where the code is checked again (own code, active plan) before checkout.
+  // Outside /api so it needs no App Check token; CORS is opened here for the two ETW sites only.
+  const OFFER_ORIGINS = ['https://etwjournal.space', 'https://www.etwjournal.space', 'https://etwiz.space', 'https://www.etwiz.space'];
+  app.get('/partner-offer', lim.coupon, send(async (req, res) => {
+    const o = String(req.get('origin') || '');
+    if (OFFER_ORIGINS.includes(o) || /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(o)) { res.set('Access-Control-Allow-Origin', o); res.set('Vary', 'Origin'); }
+    res.set('Cache-Control', 'no-store');
+    const code = normCode(req.query.code);
+    if (!/^[A-Z][A-Z0-9]{2,11}$/.test(code)) throw httpErr(400, 'That code is not valid.');
+    const cs = await db.collection(COL.codes).doc(code).get();
+    if (!cs.exists || cs.data().status !== 'active') throw httpErr(404, 'That code is not valid.');
+    const ps = await P(cs.data().uid).get();
+    if (!ps.exists || ps.data().status !== 'approved') throw httpErr(404, 'That code is not valid.');
+    res.json({ valid: true, code, plans: planTable(false) });
+  }));
   app.get('/api/partner/coupon', lim.coupon, requireAuth, send(async (req, res) => {
     const r = await liveCode(req.query.code, req.uid, req.token.email);
     res.json(offer(r.code, r.partner));
@@ -745,6 +762,24 @@ function mount(app, deps) {
     res.set('Content-Disposition', 'inline; filename="etw-' + id.replace(/[^a-z0-9-]/gi, '') + '.' + String(f.mime || 'image/jpeg').split('/')[1] + '"');
     res.send(Buffer.from(f.data, 'base64'));
   }));
+
+  // Owner sign-in for the admin pages: make sure the owner's Google account is on the admin list
+  // (admins/{uid}), so the partner admin page works with a normal Google or email-and-password sign-in.
+  // Only an existing account with a verified email is added; nobody is ever removed. Change or add
+  // owners with ADMIN_OWNER_EMAILS (comma-separated).
+  (async () => {
+    const owners = String(process.env.ADMIN_OWNER_EMAILS || 'ethereumwizardtrades@gmail.com').split(',').map((e) => e.trim().toLowerCase()).filter(Boolean);
+    for (const em of owners) {
+      try {
+        const u = await admin.auth().getUserByEmail(em);
+        if (!u.emailVerified) { console.warn('[partners] owner ' + em + ' not added to admins: email not verified'); continue; }
+        const ref = db.collection('admins').doc(u.uid);
+        if ((await ref.get()).exists) continue;
+        await ref.set({ role: 'owner', email: em, addedAt: now(), addedBy: 'owner-sign-in' });
+        console.log('[partners] added ' + em + ' to admins');
+      } catch (e) { console.warn('[partners] owner ' + em + ' not added to admins: ' + (e.code || e.message)); }
+    }
+  })();
 
   // ══ ADMIN ══════════════════════════════════════════════════════════════════
   app.get('/api/admin/partners/overview', lim.admin, requireAdmin, send(async (req, res) => {
